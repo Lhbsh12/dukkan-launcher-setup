@@ -1,0 +1,397 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_API_BASE: &str = env!("DUKKAN_SETUP_API_BASE");
+pub const WHATSAPP_SUPPORT_BASE: &str = "https://wa.me/962776473265";
+const CODE_ALPHABET: &str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleasePointer {
+    pub repo: String,
+    pub min_version: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationReceipt {
+    pub version: Option<u32>,
+    pub code_prefix: String,
+    pub machine_hash: String,
+    pub activated_at: String,
+    pub issued_at: Option<String>,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CachedActivation {
+    pub code_prefix: String,
+    pub machine_hash: String,
+    pub activated_at: String,
+    pub receipt: ActivationReceipt,
+    pub release: ReleasePointer,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationResult {
+    pub ok: bool,
+    pub status: String,
+    pub activated_at: Option<String>,
+    pub retry: bool,
+    pub code_prefix: Option<String>,
+    pub whatsapp_url: Option<String>,
+    pub release: Option<ReleasePointer>,
+    pub receipt: Option<ActivationReceipt>,
+    pub message_en: String,
+    pub message_ar: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivateApiRequest<'a> {
+    code: &'a str,
+    machine_hash: &'a str,
+    app_version: &'a str,
+    os_summary: &'a str,
+    gpu_summary: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivateOkResponse {
+    ok: bool,
+    activated_at: String,
+    #[serde(default)]
+    retry: bool,
+    receipt: ActivationReceipt,
+    release: ReleasePointer,
+}
+
+#[derive(Deserialize)]
+struct ActivateErrResponse {
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    code: String,
+}
+
+pub fn normalize_activation_code(raw: &str) -> Option<(String, String)> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.len() != 15 || !cleaned.starts_with("DKN") {
+        return None;
+    }
+    let body = &cleaned[3..];
+    if !body.chars().all(|c| CODE_ALPHABET.contains(c)) {
+        return None;
+    }
+    let formatted = format!(
+        "DKN-{}-{}-{}",
+        &body[0..4],
+        &body[4..8],
+        &body[8..12]
+    );
+    let prefix = formatted[..8].to_owned();
+    Some((formatted, prefix))
+}
+
+pub fn default_activation_cache_path() -> PathBuf {
+    if let Some(override_path) = env::var_os("DUKKAN_SETUP_ACTIVATION_CACHE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_path);
+    }
+    let base = env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    base.join("DukkanGames").join("Setup").join("activation.json")
+}
+
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("Creating directory {}", parent.display()))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".tmp-dukkan-")
+        .tempfile_in(parent)
+        .with_context(|| format!("Creating temp file in {}", parent.display()))?;
+    std::io::Write::write_all(&mut tmp, bytes)?;
+    tmp.as_file().sync_all()?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("Persisting {}", path.display()))?;
+    Ok(())
+}
+
+pub fn load_cached_activation(cache_path: &Path, current_machine_hash: &str) -> Option<CachedActivation> {
+    let bytes = fs::read(cache_path).ok()?;
+    let cached: CachedActivation = serde_json::from_slice(&bytes).ok()?;
+    if cached.machine_hash.eq_ignore_ascii_case(current_machine_hash) && !cached.receipt.signature.is_empty() {
+        Some(cached)
+    } else {
+        None
+    }
+}
+
+pub fn build_whatsapp_support_url(code_prefix: &str) -> String {
+    let clean_prefix: String = code_prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(12)
+        .collect();
+    let msg = format!(
+        "Hello Dukkan Support, please help reset 1-PC binding for launcher code prefix: {clean_prefix}"
+    );
+    let encoded: String = msg
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            b' ' => "%20".to_owned(),
+            other => format!("%{:02X}", other),
+        })
+        .collect();
+    format!("{WHATSAPP_SUPPORT_BASE}?text={encoded}")
+}
+
+pub async fn activate_code_with_api(
+    client: &Client,
+    api_base: &str,
+    cache_path: &Path,
+    raw_code: &str,
+    machine_hash: &str,
+    app_version: &str,
+    os_summary: &str,
+    gpu_summary: &str,
+) -> ActivationResult {
+    let Some((formatted, prefix)) = normalize_activation_code(raw_code) else {
+        return ActivationResult {
+            ok: false,
+            status: "invalid_code".to_owned(),
+            activated_at: None,
+            retry: false,
+            code_prefix: None,
+            whatsapp_url: Some(WHATSAPP_SUPPORT_BASE.to_owned()),
+            release: None,
+            receipt: None,
+            message_en: "Invalid code format. Expected DKN-XXXX-XXXX-XXXX.".to_owned(),
+            message_ar: "صيغة كود التفعيل غير صحيحة. الصيغة المطلوبة: DKN-XXXX-XXXX-XXXX.".to_owned(),
+        };
+    };
+
+    let endpoint = format!("{}/api/launcher/activate", api_base.trim_end_matches('/'));
+    let payload = ActivateApiRequest {
+        code: &formatted,
+        machine_hash,
+        app_version,
+        os_summary,
+        gpu_summary,
+    };
+
+    let resp = match client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(15))
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return ActivationResult {
+                ok: false,
+                status: "network_error".to_owned(),
+                activated_at: None,
+                retry: false,
+                code_prefix: Some(prefix),
+                whatsapp_url: Some(WHATSAPP_SUPPORT_BASE.to_owned()),
+                release: None,
+                receipt: None,
+                message_en: format!("Could not reach activation server: {err}. Check internet connection or continue offline fallback."),
+                message_ar: "تعذر الاتصال بخادم التفعيل. تحقق من الاتصال بالإنترنت ثم أعد المحاولة.".to_owned(),
+            };
+        }
+    };
+
+    let status_code = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+
+    if status_code.is_success() {
+        match serde_json::from_str::<ActivateOkResponse>(&body_text) {
+            Ok(ok_body) if ok_body.ok => {
+                let cached = CachedActivation {
+                    code_prefix: prefix.clone(),
+                    machine_hash: machine_hash.to_owned(),
+                    activated_at: ok_body.activated_at.clone(),
+                    receipt: ok_body.receipt.clone(),
+                    release: ok_body.release.clone(),
+                };
+                if let Ok(encoded) = serde_json::to_vec_pretty(&cached) {
+                    let _ = atomic_write_bytes(cache_path, &encoded);
+                }
+                let retry = ok_body.retry;
+                return ActivationResult {
+                    ok: true,
+                    status: "activated".to_owned(),
+                    activated_at: Some(ok_body.activated_at),
+                    retry,
+                    code_prefix: Some(prefix),
+                    whatsapp_url: None,
+                    release: Some(ok_body.release),
+                    receipt: Some(ok_body.receipt),
+                    message_en: if retry {
+                        "Activation verified for this PC (same-PC retry).".to_owned()
+                    } else {
+                        "Activation code verified and bound to this PC.".to_owned()
+                    },
+                    message_ar: if retry {
+                        "تم التحقق من التفعيل لهذا الجهاز بنجاح.".to_owned()
+                    } else {
+                        "تم تفعيل الكود وربطه بهذا الجهاز بنجاح.".to_owned()
+                    },
+                };
+            }
+            _ => {
+                return ActivationResult {
+                    ok: false,
+                    status: "network_error".to_owned(),
+                    activated_at: None,
+                    retry: false,
+                    code_prefix: Some(prefix),
+                    whatsapp_url: Some(WHATSAPP_SUPPORT_BASE.to_owned()),
+                    release: None,
+                    receipt: None,
+                    message_en: "Unexpected activation server response.".to_owned(),
+                    message_ar: "استجابة غير متوقعة من خادم التفعيل.".to_owned(),
+                };
+            }
+        }
+    }
+
+    let err_body: ActivateErrResponse = serde_json::from_str(&body_text).unwrap_or(ActivateErrResponse {
+        error: String::new(),
+        code: String::new(),
+    });
+    let err_tag = if !err_body.error.is_empty() {
+        err_body.error.as_str()
+    } else {
+        err_body.code.as_str()
+    };
+
+    if status_code.as_u16() == 409 || err_tag == "bound_to_other_pc" {
+        return ActivationResult {
+            ok: false,
+            status: "bound_to_other_pc".to_owned(),
+            activated_at: None,
+            retry: false,
+            code_prefix: Some(prefix.clone()),
+            whatsapp_url: Some(build_whatsapp_support_url(&prefix)),
+            release: None,
+            receipt: None,
+            message_en: format!(
+                "This code ({prefix}-…) is already linked to another PC. Contact Dukkan Support on WhatsApp to request a PC binding reset."
+            ),
+            message_ar: format!(
+                "هذا الكود ({prefix}-…) مرتبط مسبقاً بجهاز آخر. تواصل مع دعم دكّان عبر واتساب لإعادة ربط الجهاز."
+            ),
+        };
+    }
+
+    if status_code.as_u16() == 403 || err_tag == "revoked" {
+        return ActivationResult {
+            ok: false,
+            status: "revoked".to_owned(),
+            activated_at: None,
+            retry: false,
+            code_prefix: Some(prefix.clone()),
+            whatsapp_url: Some(build_whatsapp_support_url(&prefix)),
+            release: None,
+            receipt: None,
+            message_en: "This activation code has been revoked. Contact Dukkan Support on WhatsApp.".to_owned(),
+            message_ar: "تم إيقاف كود التفعيل هذا. يرجى التواصل مع دعم دكّان عبر واتساب.".to_owned(),
+        };
+    }
+
+    if status_code.as_u16() == 429 || err_tag == "rate_limited" {
+        return ActivationResult {
+            ok: false,
+            status: "rate_limited".to_owned(),
+            activated_at: None,
+            retry: false,
+            code_prefix: Some(prefix),
+            whatsapp_url: Some(WHATSAPP_SUPPORT_BASE.to_owned()),
+            release: None,
+            receipt: None,
+            message_en: "Too many activation attempts. Please wait a few minutes and try again.".to_owned(),
+            message_ar: "عدد محاولات التفعيل كبير جداً. انتظر بضع دقائق ثم أعد المحاولة.".to_owned(),
+        };
+    }
+
+    if status_code.as_u16() == 404 || err_tag == "invalid_code" {
+        return ActivationResult {
+            ok: false,
+            status: "invalid_code".to_owned(),
+            activated_at: None,
+            retry: false,
+            code_prefix: Some(prefix),
+            whatsapp_url: Some(WHATSAPP_SUPPORT_BASE.to_owned()),
+            release: None,
+            receipt: None,
+            message_en: "Activation code was not recognized. Double-check the characters and try again.".to_owned(),
+            message_ar: "كود التفعيل غير صحيح. تأكد من الأحرف والأرقام وأعد المحاولة.".to_owned(),
+        };
+    }
+
+    ActivationResult {
+        ok: false,
+        status: "network_error".to_owned(),
+        activated_at: None,
+        retry: false,
+        code_prefix: Some(prefix),
+        whatsapp_url: Some(WHATSAPP_SUPPORT_BASE.to_owned()),
+        release: None,
+        receipt: None,
+        message_en: format!("Activation server error ({}). Please retry shortly.", status_code.as_u16()),
+        message_ar: "حدث خطأ مؤقت في خادم التفعيل. أعد المحاولة بعد قليل.".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_crockford_codes_and_rejects_ambiguous_chars() {
+        assert_eq!(
+            normalize_activation_code(" dkn abcd 2345 efgh "),
+            Some(("DKN-ABCD-2345-EFGH".to_owned(), "DKN-ABCD".to_owned()))
+        );
+        // Reject ambiguous 0/O/1/I/L
+        assert_eq!(normalize_activation_code("DKN-O1IL-2345-ABCD"), None);
+        assert_eq!(normalize_activation_code("DKN-SHORT"), None);
+    }
+
+    #[test]
+    fn whatsapp_url_contains_prefix_only_never_full_code() {
+        let url = build_whatsapp_support_url("DKN-ABCD");
+        assert!(url.starts_with("https://wa.me/962776473265?text="));
+        assert!(url.contains("DKN-ABCD"));
+        assert!(!url.contains("2345"));
+    }
+}

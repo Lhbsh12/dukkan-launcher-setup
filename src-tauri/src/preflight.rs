@@ -1,0 +1,684 @@
+use std::{
+    path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use reqwest::Client;
+use serde::Serialize;
+
+pub const VC_REDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
+
+pub trait FilesystemChecker: Send + Sync {
+    fn filesystem_name(&self, path: &Path) -> Result<String>;
+}
+
+pub trait DiskSpaceProvider: Send + Sync {
+    fn available_bytes(&self, path: &Path) -> Result<u64>;
+}
+
+pub struct OsSystemProvider;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorProbeResult {
+    pub host: String,
+    pub probe_url: String,
+    pub reachable: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckItem {
+    pub id: String,
+    pub level: String, // "green" | "yellow" | "red"
+    pub title_en: String,
+    pub title_ar: String,
+    pub detail_en: String,
+    pub detail_ar: String,
+    pub action_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightReport {
+    pub can_proceed: bool,
+    pub os_summary: String,
+    pub gpu_summary: String,
+    pub filesystem: String,
+    pub available_bytes: u64,
+    pub required_bytes: u64,
+    pub remaining_needed_bytes: u64,
+    pub checks: Vec<CheckItem>,
+    pub mirrors: Vec<MirrorProbeResult>,
+}
+
+pub fn required_space_with_headroom(total_bytes: u64) -> u64 {
+    total_bytes.saturating_add(total_bytes.div_ceil(10))
+}
+
+pub fn remaining_space_needed(total_bytes: u64, already_on_disk_bytes: u64) -> u64 {
+    required_space_with_headroom(total_bytes).saturating_sub(already_on_disk_bytes)
+}
+
+pub fn format_gb(bytes: u64) -> f64 {
+    (bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+}
+
+pub fn is_fat32_or_fat(fs_name: &str) -> bool {
+    let upper = fs_name.trim().to_ascii_uppercase();
+    upper == "FAT32" || upper == "FAT" || upper == "FAT16"
+}
+
+pub fn validate_target_filesystem(fs_name: &str) -> CheckItem {
+    let clean = fs_name.trim();
+    if is_fat32_or_fat(clean) {
+        CheckItem {
+            id: "filesystem".to_owned(),
+            level: "red".to_owned(),
+            title_en: format!("Drive uses {clean} (unsupported)"),
+            title_ar: format!("القرص يعمل بنظام {clean} غير المدعوم"),
+            detail_en: "FAT32 has a 4 GB file-size limit and cannot store large game files. Choose an NTFS drive or reformat to NTFS."
+                .to_owned(),
+            detail_ar: "نظام الملفات FAT32 لا يدعم ملفات تتجاوز 4 غيغابايت. اختر قرصاً بنظام NTFS أو حوّل القرص إلى NTFS."
+                .to_owned(),
+            action_url: None,
+        }
+    } else if clean.eq_ignore_ascii_case("NTFS") {
+        CheckItem {
+            id: "filesystem".to_owned(),
+            level: "green".to_owned(),
+            title_en: "Filesystem: NTFS".to_owned(),
+            title_ar: "نظام الملفات: NTFS".to_owned(),
+            detail_en: "Supports large game files without the 4 GB FAT32 limit.".to_owned(),
+            detail_ar: "يدعم الملفات الكبيرة بدون حد 4 غيغابايت.".to_owned(),
+            action_url: None,
+        }
+    } else {
+        CheckItem {
+            id: "filesystem".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: format!("Filesystem: {clean} (NTFS recommended)"),
+            title_ar: format!("نظام الملفات: {clean} (يُفضّل NTFS)"),
+            detail_en: "Target partition is not NTFS. NTFS is recommended for best compatibility.".to_owned(),
+            detail_ar: "القسم المختار ليس NTFS؛ يُنصح باستخدام قرص NTFS لأفضل توافقية.".to_owned(),
+            action_url: None,
+        }
+    }
+}
+
+pub fn evaluate_disk_gate(
+    available_bytes: u64,
+    total_manifest_bytes: u64,
+    already_on_disk_bytes: u64,
+) -> (bool, CheckItem) {
+    let required_total = required_space_with_headroom(total_manifest_bytes);
+    let remaining_needed = required_total.saturating_sub(already_on_disk_bytes);
+    if available_bytes >= remaining_needed {
+        let avail_gb = format_gb(available_bytes);
+        let need_gb = format_gb(remaining_needed);
+        (
+            true,
+            CheckItem {
+                id: "disk_space".to_owned(),
+                level: "green".to_owned(),
+                title_en: format!("Free space: {avail_gb:.2} GB available"),
+                title_ar: format!("المساحة المتوفرة: {avail_gb:.2} غيغابايت"),
+                detail_en: format!(
+                    "Needs {need_gb:.2} GB remaining (manifest + 10% safety headroom, journal-aware)."
+                ),
+                detail_ar: format!(
+                    "المطلوب المتبقي: {need_gb:.2} غيغابايت (حجم البيانات + هامش أمان 10% مع احتساب الملفات المحمّلة)."
+                ),
+                action_url: None,
+            },
+        )
+    } else {
+        let deficit = remaining_needed.saturating_sub(available_bytes);
+        let deficit_gb = format_gb(deficit).max(0.01);
+        let need_gb = format_gb(remaining_needed);
+        let avail_gb = format_gb(available_bytes);
+        (
+            false,
+            CheckItem {
+                id: "disk_space".to_owned(),
+                level: "red".to_owned(),
+                title_en: format!("Not enough free space (need {need_gb:.2} GB, free {avail_gb:.2} GB)"),
+                title_ar: format!("المساحة الحرة غير كافية (المطلوب {need_gb:.2} غيغابايت، المتاح {avail_gb:.2} غيغابايت)"),
+                detail_en: format!(
+                    "Free up at least {deficit_gb:.2} GB on the target drive or choose another NTFS drive."
+                ),
+                detail_ar: format!(
+                    "يرجى توفير مساحة إضافية لا تقل عن {deficit_gb:.2} غيغابايت على القرص المختار أو اختيار قرص آخر."
+                ),
+                action_url: None,
+            },
+        )
+    }
+}
+
+fn find_existing_dir(path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    while !cur.exists() {
+        if let Some(parent) = cur.parent() {
+            if parent == cur {
+                break;
+            }
+            cur = parent.to_path_buf();
+        } else {
+            break;
+        }
+    }
+    if cur.is_file() {
+        cur.parent().unwrap_or(&cur).to_path_buf()
+    } else {
+        cur
+    }
+}
+
+fn extract_volume_root(path: &Path) -> PathBuf {
+    let existing = find_existing_dir(path);
+    let mut comps = existing.components();
+    if let Some(Component::Prefix(prefix)) = comps.next() {
+        let mut root = PathBuf::from(prefix.as_os_str());
+        root.push("\\");
+        return root;
+    }
+    PathBuf::from("C:\\")
+}
+
+#[cfg(windows)]
+impl FilesystemChecker for OsSystemProvider {
+    fn filesystem_name(&self, path: &Path) -> Result<String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{Win32::Storage::FileSystem::GetVolumeInformationW, core::PCWSTR};
+
+        let root = extract_volume_root(path);
+        let wide_root: Vec<u16> = root
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut fs_buf = vec![0u16; 64];
+        unsafe {
+            GetVolumeInformationW(
+                PCWSTR(wide_root.as_ptr()),
+                None,
+                None,
+                None,
+                None,
+                Some(&mut fs_buf),
+            )?;
+        }
+        let fs_name = String::from_utf16_lossy(&fs_buf)
+            .trim_end_matches('\0')
+            .to_owned();
+        Ok(if fs_name.is_empty() {
+            "UNKNOWN".to_owned()
+        } else {
+            fs_name
+        })
+    }
+}
+
+#[cfg(not(windows))]
+impl FilesystemChecker for OsSystemProvider {
+    fn filesystem_name(&self, _path: &Path) -> Result<String> {
+        Ok("NTFS".to_owned())
+    }
+}
+
+#[cfg(windows)]
+impl DiskSpaceProvider for OsSystemProvider {
+    fn available_bytes(&self, path: &Path) -> Result<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
+
+        let target = find_existing_dir(path);
+        let wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut avail: u64 = 0;
+        unsafe {
+            GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut avail), None, None)?;
+        }
+        Ok(avail)
+    }
+}
+
+#[cfg(not(windows))]
+impl DiskSpaceProvider for OsSystemProvider {
+    fn available_bytes(&self, _path: &Path) -> Result<u64> {
+        Ok(100 * 1024 * 1024 * 1024)
+    }
+}
+
+#[cfg(windows)]
+fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
+    use windows::{
+        Wdk::System::SystemServices::RtlGetVersion,
+        Win32::Foundation::ERROR_SUCCESS,
+        Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_VALUE_TYPE, RegCloseKey,
+            RegOpenKeyExW, RegQueryValueExW,
+        },
+        Win32::System::SystemInformation::OSVERSIONINFOW,
+        core::w,
+    };
+
+    let mut ver = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    let (os_ok, os_summary) = if unsafe { RtlGetVersion(&mut ver) }.is_ok() {
+        let name = if ver.dwBuildNumber >= 22000 {
+            "Win11 x64"
+        } else if ver.dwMajorVersion >= 10 {
+            "Win10 x64"
+        } else {
+            "Windows (Old)"
+        };
+        let is_x64 = cfg!(target_pointer_width = "64");
+        (
+            ver.dwMajorVersion >= 10 && is_x64,
+            format!("{name} ({})", ver.dwBuildNumber),
+        )
+    } else {
+        (cfg!(target_pointer_width = "64"), "Windows x64".to_owned())
+    };
+
+    let os_item = if os_ok {
+        CheckItem {
+            id: "os".to_owned(),
+            level: "green".to_owned(),
+            title_en: format!("OS: {os_summary}"),
+            title_ar: format!("نظام التشغيل: {os_summary}"),
+            detail_en: "Supported 64-bit Windows version.".to_owned(),
+            detail_ar: "إصدار ويندوز 64 بت مدعوم.".to_owned(),
+            action_url: None,
+        }
+    } else {
+        CheckItem {
+            id: "os".to_owned(),
+            level: "red".to_owned(),
+            title_en: format!("Unsupported OS: {os_summary}"),
+            title_ar: format!("نظام تشغيل غير مدعوم: {os_summary}"),
+            detail_en: "Windows 10 or Windows 11 (64-bit) is required.".to_owned(),
+            detail_ar: "يتطلب ويندوز 10 أو ويندوز 11 بنواة 64 بت.".to_owned(),
+            action_url: None,
+        }
+    };
+
+    let vcpp_installed = unsafe {
+        let mut hkey = HKEY::default();
+        let st = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"),
+            Some(0),
+            KEY_READ | KEY_WOW64_64KEY,
+            &mut hkey,
+        );
+        if st == ERROR_SUCCESS {
+            let mut val: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let mut rtype = REG_VALUE_TYPE::default();
+            let q = RegQueryValueExW(
+                hkey,
+                w!("Installed"),
+                None,
+                Some(&mut rtype),
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(hkey);
+            q == ERROR_SUCCESS && val == 1
+        } else {
+            false
+        }
+    };
+
+    let vcpp_item = if vcpp_installed {
+        CheckItem {
+            id: "vcpp".to_owned(),
+            level: "green".to_owned(),
+            title_en: "Visual C++ 2015–2022 x64 Runtime installed".to_owned(),
+            title_ar: "حزمة Visual C++ 2015–2022 x64 مثبّتة".to_owned(),
+            detail_en: "Required C++ runtime libraries are present.".to_owned(),
+            detail_ar: "مكتبات التشغيل المطلوبة متوفرة.".to_owned(),
+            action_url: None,
+        }
+    } else {
+        CheckItem {
+            id: "vcpp".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "Visual C++ x64 Runtime missing".to_owned(),
+            title_ar: "حزمة Visual C++ x64 غير مثبّتة".to_owned(),
+            detail_en: "Install Microsoft VC++ Redistributable (x64) if the launcher fails to boot.".to_owned(),
+            detail_ar: "يُفضّل تثبيت حزمة Microsoft VC++ (x64) لضمان تشغيل المشغل بسلاسة.".to_owned(),
+            action_url: Some(VC_REDIST_URL.to_owned()),
+        }
+    };
+
+    (os_item, os_summary, vcpp_item)
+}
+
+#[cfg(not(windows))]
+fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
+    (
+        CheckItem {
+            id: "os".to_owned(),
+            level: "green".to_owned(),
+            title_en: "OS: Non-Windows test host".to_owned(),
+            title_ar: "نظام التشغيل: بيئة اختبار".to_owned(),
+            detail_en: "OK".to_owned(),
+            detail_ar: "جيد".to_owned(),
+            action_url: None,
+        },
+        std::env::consts::OS.to_owned(),
+        CheckItem {
+            id: "vcpp".to_owned(),
+            level: "green".to_owned(),
+            title_en: "VC++ check skipped".to_owned(),
+            title_ar: "تم تخطي فحص VC++".to_owned(),
+            detail_en: "OK".to_owned(),
+            detail_ar: "جيد".to_owned(),
+            action_url: None,
+        },
+    )
+}
+
+#[cfg(windows)]
+fn detect_gpu_check() -> (CheckItem, String) {
+    use windows::{
+        Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+        },
+        core::Interface,
+    };
+
+    let desc_opt = unsafe {
+        CreateDXGIFactory1::<IDXGIFactory1>().ok().and_then(|factory| {
+            let preferred = factory.cast::<IDXGIFactory6>().ok();
+            (0..)
+                .map_while(|index| {
+                    preferred
+                        .as_ref()
+                        .map_or_else(
+                            || factory.EnumAdapters1(index),
+                            |f6| {
+                                f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                                    index,
+                                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                )
+                            },
+                        )
+                        .ok()
+                })
+                .filter_map(|a| a.GetDesc1().ok())
+                .find(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+        })
+    };
+
+    if let Some(desc) = desc_opt {
+        let gpu_name = String::from_utf16_lossy(&desc.Description)
+            .trim_end_matches('\0')
+            .trim()
+            .to_owned();
+        let lower = gpu_name.to_ascii_lowercase();
+        let is_rtx = lower.contains("rtx") || desc.VendorId == 0x10DE;
+        if is_rtx {
+            let item = CheckItem {
+                id: "gpu".to_owned(),
+                level: "green".to_owned(),
+                title_en: format!("GPU (DXGI/D3D12): {gpu_name}"),
+                title_ar: format!("بطاقة الرسوميات: {gpu_name}"),
+                detail_en: "Compatible hardware GPU detected.".to_owned(),
+                detail_ar: "تم التعرف على بطاقة رسوميات متوافقة.".to_owned(),
+                action_url: None,
+            };
+            return (item, gpu_name);
+        }
+        let item = CheckItem {
+            id: "gpu".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: format!("GPU detected: {gpu_name}"),
+            title_ar: format!("تم العثور على بطاقة: {gpu_name}"),
+            detail_en: "NVIDIA RTX GPU is recommended for ray-tracing/whiskey enhancements; non-blocking warning."
+                .to_owned(),
+            detail_ar: "يُفضّل وجود بطاقة NVIDIA RTX لأفضل أداء؛ يمكنك المتابعة مع هذا التحذير."
+                .to_owned(),
+            action_url: None,
+        };
+        (item, gpu_name)
+    } else {
+        let item = CheckItem {
+            id: "gpu".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "No hardware DXGI adapter reported".to_owned(),
+            title_ar: "لم يتم رصد بطاقة رسوميات DXGI عتادية".to_owned(),
+            detail_en: "Ensure GPU drivers are installed (non-blocking warning).".to_owned(),
+            detail_ar: "تأكد من تثبيت تعريف بطاقة الشاشة (تحذير غير مانع).".to_owned(),
+            action_url: None,
+        };
+        (item, "Unknown GPU".to_owned())
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_gpu_check() -> (CheckItem, String) {
+    (
+        CheckItem {
+            id: "gpu".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "GPU check unavailable".to_owned(),
+            title_ar: "فحص البطاقة غير متاح".to_owned(),
+            detail_en: "Non-blocking warning.".to_owned(),
+            detail_ar: "تحذير غير مانع.".to_owned(),
+            action_url: None,
+        },
+        "Unknown GPU".to_owned(),
+    )
+}
+
+pub async fn probe_mirrors(client: &Client, probe_urls: &[String]) -> Vec<MirrorProbeResult> {
+    let mut results = Vec::new();
+    for url_str in probe_urls {
+        let host = reqwest::Url::parse(url_str)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_owned()))
+            .unwrap_or_else(|| url_str.clone());
+        let started = Instant::now();
+        let res = client
+            .head(url_str)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+
+        let final_res = match res {
+            Ok(resp) if resp.status().as_u16() == 405 => {
+                client
+                    .get(url_str)
+                    .header("Range", "bytes=0-0")
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+            }
+            other => other,
+        };
+
+        let elapsed = started.elapsed().as_millis() as u64;
+        match final_res {
+            Ok(r) => {
+                let code = r.status().as_u16();
+                let ok = r.status().is_success() || code == 206;
+                results.push(MirrorProbeResult {
+                    host,
+                    probe_url: url_str.clone(),
+                    reachable: ok,
+                    status_code: Some(code),
+                    latency_ms: elapsed,
+                    detail: if ok {
+                        format!("HTTP {code} ({elapsed} ms)")
+                    } else {
+                        format!("HTTP {code} unavailable")
+                    },
+                });
+            }
+            Err(err) => {
+                results.push(MirrorProbeResult {
+                    host,
+                    probe_url: url_str.clone(),
+                    reachable: false,
+                    status_code: None,
+                    latency_ms: elapsed,
+                    detail: format!("Unreachable: {err}"),
+                });
+            }
+        }
+    }
+    results
+}
+
+pub async fn run_preflight_checks(
+    client: &Client,
+    target_dir: &Path,
+    total_manifest_bytes: u64,
+    already_on_disk_bytes: u64,
+    mirror_probe_urls: &[String],
+    fs_checker: &dyn FilesystemChecker,
+    space_provider: &dyn DiskSpaceProvider,
+) -> PreflightReport {
+    let (os_check, os_summary, vcpp_check) = detect_os_and_vcpp();
+    let (gpu_check, gpu_summary) = detect_gpu_check();
+
+    let fs_name = fs_checker
+        .filesystem_name(target_dir)
+        .unwrap_or_else(|_| "UNKNOWN".to_owned());
+    let fs_check = validate_target_filesystem(&fs_name);
+
+    let available_bytes = space_provider.available_bytes(target_dir).unwrap_or(0);
+    let required_bytes = required_space_with_headroom(total_manifest_bytes);
+    let remaining_needed_bytes = remaining_space_needed(total_manifest_bytes, already_on_disk_bytes);
+    let (space_ok, disk_check) =
+        evaluate_disk_gate(available_bytes, total_manifest_bytes, already_on_disk_bytes);
+
+    let mirrors = probe_mirrors(client, mirror_probe_urls).await;
+    let mirror_check = if mirror_probe_urls.is_empty() {
+        CheckItem {
+            id: "mirrors".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "No mirror URLs loaded yet".to_owned(),
+            title_ar: "لم يتم تحميل روابط السيرفرات بعد".to_owned(),
+            detail_en: "Select a signed manifest or use an existing local folder / offline bundle."
+                .to_owned(),
+            detail_ar: "حمّل قائمة البيانات الموقّعة أو استخدم مجلداً محلياً جاهزاً.".to_owned(),
+            action_url: None,
+        }
+    } else if mirrors.iter().any(|m| m.reachable) {
+        let up = mirrors.iter().filter(|m| m.reachable).count();
+        CheckItem {
+            id: "mirrors".to_owned(),
+            level: "green".to_owned(),
+            title_en: format!("{up}/{} download mirrors reachable", mirrors.len()),
+            title_ar: format!("{up} من {} سيرفرات تحميل متاحة", mirrors.len()),
+            detail_en: "5s HEAD/Range probe succeeded.".to_owned(),
+            detail_ar: "تم التحقق من جاهزية الاتصال بالسيرفرات.".to_owned(),
+            action_url: None,
+        }
+    } else {
+        CheckItem {
+            id: "mirrors".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "No mirrors reachable right now".to_owned(),
+            title_ar: "تعذر الوصول إلى سيرفرات التحميل حالياً".to_owned(),
+            detail_en: "You can retry later or use an existing local folder / offline package."
+                .to_owned(),
+            detail_ar: "يمكنك المحاولة لاحقاً أو استخدام مجلد محلي جاهز أو الحزمة المدمجة."
+                .to_owned(),
+            action_url: None,
+        }
+    };
+
+    let os_ok = os_check.level != "red";
+    let fs_ok = fs_check.level != "red";
+    let can_proceed = os_ok && fs_ok && space_ok;
+
+    PreflightReport {
+        can_proceed,
+        os_summary,
+        gpu_summary,
+        filesystem: fs_name,
+        available_bytes,
+        required_bytes,
+        remaining_needed_bytes,
+        checks: vec![os_check, gpu_check, vcpp_check, fs_check, disk_check, mirror_check],
+        mirrors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockFs(&'static str);
+    impl FilesystemChecker for MockFs {
+        fn filesystem_name(&self, _path: &Path) -> Result<String> {
+            Ok(self.0.to_owned())
+        }
+    }
+
+    struct MockSpace(u64);
+    impl DiskSpaceProvider for MockSpace {
+        fn available_bytes(&self, _path: &Path) -> Result<u64> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn fat32_is_rejected_with_bilingual_4gb_message() {
+        let item = validate_target_filesystem("FAT32");
+        assert_eq!(item.level, "red");
+        assert!(item.detail_en.contains("4 GB"));
+        assert!(item.detail_ar.contains("FAT32"));
+        assert!(item.detail_ar.contains("NTFS"));
+    }
+
+    #[test]
+    fn disk_gate_accounts_for_ten_percent_headroom_and_journal_bytes() {
+        // total = 1000 -> required = 1100
+        let (ok_fail, item_fail) = evaluate_disk_gate(1050, 1000, 0);
+        assert!(!ok_fail);
+        assert_eq!(item_fail.level, "red");
+        assert!(item_fail.detail_en.contains("Free up at least"));
+
+        // With 200 bytes already verified/partial on disk -> remaining = 900 -> 1050 passes
+        let (ok_resume, item_ok) = evaluate_disk_gate(1050, 1000, 200);
+        assert!(ok_resume);
+        assert_eq!(item_ok.level, "green");
+    }
+
+    #[tokio::test]
+    async fn preflight_blocks_fat32_and_insufficient_disk_cleanly() {
+        let client = Client::new();
+        let rep = run_preflight_checks(
+            &client,
+            Path::new("D:\\Games"),
+            10_000_000_000,
+            0,
+            &[],
+            &MockFs("FAT32"),
+            &MockSpace(1_000_000_000),
+        )
+        .await;
+        assert!(!rep.can_proceed);
+        assert_eq!(rep.filesystem, "FAT32");
+        assert!(rep.checks.iter().any(|c| c.id == "filesystem" && c.level == "red"));
+        assert!(rep.checks.iter().any(|c| c.id == "disk_space" && c.level == "red"));
+    }
+}

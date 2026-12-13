@@ -1,0 +1,1800 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::{Seek, SeekFrom, Write},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use futures_util::StreamExt;
+use reqwest::Client;
+use ring::{
+    rand::{SecureRandom, SystemRandom},
+    signature::{ED25519, UnparsedPublicKey},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    activation::atomic_write_bytes,
+    installer::{SETUP_VERSION, check_min_client_version, sha256_file_hex},
+    preflight::{
+        DiskSpaceProvider, FilesystemChecker, OsSystemProvider, format_gb, is_fat32_or_fat,
+        probe_mirrors, validate_target_filesystem,
+    },
+    telemetry::{TelemetryReport, sanitize_host_label, send_telemetry},
+};
+
+pub const MANIFEST_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/manifest-signing.pub");
+pub const DEFAULT_CHUNK_SIZE: u64 = 8 * 1024 * 1024; // 8 MB
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestMirror {
+    pub url: String,
+    pub priority: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestFile {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default = "default_true")]
+    pub critical: bool,
+    pub mirrors: Vec<ManifestMirror>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameManifestV2 {
+    pub schema_version: u32,
+    pub game_id: String,
+    pub data_version: String,
+    pub total_bytes: u64,
+    pub min_client_version: String,
+    pub files: Vec<ManifestFile>,
+    pub roots_hash: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DownloadMode {
+    Full,
+    CriticalOnly,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileJournalStatus {
+    Pending,
+    Partial,
+    Verified,
+    Deferred,
+    Quarantined,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileJournalEntry {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub status: FileJournalStatus,
+    pub chunk_size: u64,
+    pub completed_chunks: Vec<u64>,
+    #[serde(default)]
+    pub chunk_progress: BTreeMap<u64, u64>,
+    pub bytes_committed: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadStateJournal {
+    pub version: u32,
+    pub game_id: String,
+    pub data_version: String,
+    pub roots_hash: String,
+    pub files: BTreeMap<String, FileJournalEntry>,
+    pub updated_at_ms: u128,
+}
+
+#[derive(Clone)]
+pub struct DownloaderConfig {
+    pub chunk_size: u64,
+    pub max_concurrency: usize,
+    pub breaker_threshold: u32,
+    pub breaker_cooldown: Duration,
+    pub backoff_base: Duration,
+    pub retries_per_host: u32,
+    pub request_timeout: Duration,
+    pub current_client_version: String,
+    pub api_base: Option<String>,
+    pub fs_checker: Arc<dyn FilesystemChecker>,
+    pub space_provider: Arc<dyn DiskSpaceProvider>,
+}
+
+impl Default for DownloaderConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            max_concurrency: 4,
+            breaker_threshold: 3,
+            breaker_cooldown: Duration::from_secs(600),
+            backoff_base: Duration::from_secs(1),
+            retries_per_host: 3,
+            request_timeout: Duration::from_secs(30),
+            current_client_version: SETUP_VERSION.to_owned(),
+            api_base: Some(crate::activation::DEFAULT_API_BASE.to_owned()),
+            fs_checker: Arc::new(OsSystemProvider),
+            space_provider: Arc::new(OsSystemProvider),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgressEvent {
+    pub current_file: String,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub active_host: String,
+    pub stage: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadOutcome {
+    pub status: String, // "completed" | "selective_completed" | "paused_disk_full" | "update_required" | "rejected_fat32" | "failed"
+    pub degradation_step: u8,
+    pub verify_result: String,
+    pub files_verified: usize,
+    pub files_deferred: usize,
+    pub files_repaired: usize,
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub mirror_switches: u32,
+    pub retry_count: u32,
+    pub host_used: String,
+    pub quarantined_files: Vec<String>,
+    pub deficit_bytes: Option<u64>,
+    pub message_en: String,
+    pub message_ar: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyRepairReport {
+    pub ok: bool,
+    pub verified_ok: usize,
+    pub repaired: usize,
+    pub fetched_deferred: usize,
+    pub missing_unrepaired: usize,
+    pub quarantined_files: Vec<String>,
+    pub bytes_transferred: u64,
+    pub mirror_switches: u32,
+    pub retry_count: u32,
+    pub host_used: String,
+    pub message_en: String,
+    pub message_ar: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineBundleInfo {
+    pub found: bool,
+    pub bundle_dir: String,
+    pub has_manifest: bool,
+    pub game_id: Option<String>,
+    pub data_version: Option<String>,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct HostState {
+    consecutive_errors: u32,
+    cooled_until: Option<Instant>,
+}
+
+pub struct HostHealthPool {
+    states: BTreeMap<String, HostState>,
+    threshold: u32,
+    cooldown: Duration,
+}
+
+impl HostHealthPool {
+    pub fn new(threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            states: BTreeMap::new(),
+            threshold: threshold.max(1),
+            cooldown,
+        }
+    }
+
+    pub fn host_key(url: &str) -> String {
+        if let Ok(parsed) = reqwest::Url::parse(url) {
+            if let Some(host) = parsed.host_str() {
+                return match parsed.port() {
+                    Some(port) => format!("{}:{}", host.to_ascii_lowercase(), port),
+                    None => host.to_ascii_lowercase(),
+                };
+            }
+        }
+        url.to_owned()
+    }
+
+    pub fn is_in_cooldown(&self, host_key: &str) -> bool {
+        self.states
+            .get(host_key)
+            .and_then(|s| s.cooled_until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn needs_half_open_probe(&self, host_key: &str) -> bool {
+        self.states
+            .get(host_key)
+            .and_then(|s| s.cooled_until)
+            .is_some_and(|until| Instant::now() >= until)
+    }
+
+    pub fn record_success(&mut self, host_key: &str) {
+        self.states.insert(
+            host_key.to_owned(),
+            HostState {
+                consecutive_errors: 0,
+                cooled_until: None,
+            },
+        );
+    }
+
+    /// Returns true if this error just tripped the circuit breaker.
+    pub fn record_failure(&mut self, host_key: &str) -> bool {
+        let entry = self.states.entry(host_key.to_owned()).or_insert(HostState {
+            consecutive_errors: 0,
+            cooled_until: None,
+        });
+        entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
+        if entry.consecutive_errors >= self.threshold {
+            entry.cooled_until = Some(Instant::now() + self.cooldown);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn now_unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn is_sha256_lower(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn validate_relative_path(rel_path: &str) -> Result<()> {
+    ensure!(
+        !rel_path.is_empty() && rel_path.len() <= 512,
+        "Invalid manifest path length"
+    );
+    ensure!(
+        !rel_path.starts_with('/') && !rel_path.contains('\\') && !rel_path.contains(':'),
+        "Manifest path must be relative POSIX without drive letters or backslashes: {rel_path}"
+    );
+    ensure!(
+        !rel_path.bytes().any(|b| b < 0x20 || b == 0x7f),
+        "Manifest path contains control characters: {rel_path}"
+    );
+    for seg in rel_path.split('/') {
+        ensure!(
+            !seg.is_empty() && seg != "." && seg != "..",
+            "Manifest path contains unsafe segment: {rel_path}"
+        );
+    }
+    Ok(())
+}
+
+pub fn safe_join(root: &Path, rel_path: &str) -> Result<PathBuf> {
+    validate_relative_path(rel_path)?;
+    let mut dest = root.to_path_buf();
+    for seg in rel_path.split('/') {
+        let p = Path::new(seg);
+        ensure!(
+            matches!(p.components().next(), Some(Component::Normal(_))) && p.components().count() == 1,
+            "Unsafe path component in {rel_path}"
+        );
+        dest.push(seg);
+    }
+    Ok(dest)
+}
+
+pub fn compute_roots_hash(files: &[ManifestFile]) -> Result<String> {
+    ensure!(!files.is_empty(), "Manifest files array must not be empty");
+    let mut sorted: Vec<&ManifestFile> = files.iter().collect();
+    sorted.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+
+    let mut seen = BTreeSet::new();
+    let mut hasher = Sha256::new();
+    for file in sorted {
+        validate_relative_path(&file.path)?;
+        ensure!(
+            seen.insert(file.path.as_str()),
+            "Duplicate manifest file path: {}",
+            file.path
+        );
+        ensure!(
+            is_sha256_lower(&file.sha256),
+            "Invalid sha256 hex for {}",
+            file.path
+        );
+        hasher.update(format!("{}\t{}\t{}\n", file.path, file.size, file.sha256).as_bytes());
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn compute_mirrors_digest(files: &[ManifestFile]) -> Result<String> {
+    let mut sorted_files: Vec<&ManifestFile> = files.iter().collect();
+    sorted_files.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+
+    let mut hasher = Sha256::new();
+    for file in sorted_files {
+        validate_relative_path(&file.path)?;
+        ensure!(
+            !file.mirrors.is_empty(),
+            "Manifest file {} must define at least one mirror",
+            file.path
+        );
+        let mut sorted_mirrors: Vec<&ManifestMirror> = file.mirrors.iter().collect();
+        sorted_mirrors.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.url.as_bytes().cmp(b.url.as_bytes()))
+        });
+        for m in sorted_mirrors {
+            let trimmed = m.url.trim();
+            let parsed = reqwest::Url::parse(trimmed)
+                .with_context(|| format!("Invalid mirror URL: {}", m.url))?;
+            ensure!(
+                matches!(parsed.scheme(), "http" | "https"),
+                "Unsupported mirror URL scheme: {}",
+                m.url
+            );
+            hasher.update(format!("{}\t{}\t{}\n", file.path, m.priority, trimmed).as_bytes());
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn build_manifest_signing_payload(manifest: &GameManifestV2) -> Result<String> {
+    ensure!(
+        !manifest.game_id.is_empty() && !manifest.game_id.contains(".."),
+        "Invalid manifest gameId"
+    );
+    ensure!(
+        !manifest.data_version.is_empty() && !manifest.data_version.contains(".."),
+        "Invalid manifest dataVersion"
+    );
+    ensure!(
+        !manifest.min_client_version.is_empty()
+            && !manifest.min_client_version.chars().any(|c| c == '\n' || c == '\r' || c == '\t'),
+        "Invalid manifest minClientVersion"
+    );
+    ensure!(is_sha256_lower(&manifest.roots_hash), "Invalid manifest rootsHash");
+    let mirrors_digest = compute_mirrors_digest(&manifest.files)?;
+    Ok(format!(
+        "dukkan-manifest-v2\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        manifest.game_id,
+        manifest.data_version,
+        manifest.total_bytes,
+        manifest.min_client_version,
+        manifest.roots_hash,
+        mirrors_digest
+    ))
+}
+
+pub fn verify_manifest_v2(manifest: &GameManifestV2, public_key: &[u8; 32]) -> Result<()> {
+    ensure!(
+        manifest.schema_version == 2,
+        "Unsupported manifest schemaVersion: {}",
+        manifest.schema_version
+    );
+    ensure!(!manifest.files.is_empty(), "Manifest contains zero files");
+
+    let measured_total = manifest
+        .files
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.size))
+        .ok_or_else(|| anyhow!("Manifest file size sum overflow"))?;
+    ensure!(
+        measured_total == manifest.total_bytes,
+        "Manifest totalBytes mismatch: declared {}, measured {measured_total}",
+        manifest.total_bytes
+    );
+
+    let computed_roots = compute_roots_hash(&manifest.files)?;
+    ensure!(
+        computed_roots == manifest.roots_hash,
+        "Manifest rootsHash mismatch"
+    );
+
+    ensure!(
+        manifest.signature.len() == 128 && manifest.signature.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Manifest signature must be 128 hex chars"
+    );
+    let sig_bytes = hex::decode(&manifest.signature).context("Decoding manifest signature hex")?;
+    let payload = build_manifest_signing_payload(manifest)?;
+    let verifier = UnparsedPublicKey::new(&ED25519, public_key);
+    verifier
+        .verify(payload.as_bytes(), &sig_bytes)
+        .map_err(|_| anyhow!("Manifest Ed25519 signature verification failed"))?;
+    Ok(())
+}
+
+pub fn parse_and_verify_manifest(raw_json: &str, public_key: &[u8; 32]) -> Result<GameManifestV2> {
+    let manifest: GameManifestV2 =
+        serde_json::from_str(raw_json).context("Parsing data-manifest.json")?;
+    verify_manifest_v2(&manifest, public_key)?;
+    Ok(manifest)
+}
+
+pub async fn fetch_verified_manifest(
+    client: &Client,
+    manifest_url: &str,
+    public_key: &[u8; 32],
+) -> Result<GameManifestV2> {
+    let body = client
+        .get(manifest_url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .with_context(|| format!("Fetching manifest from {manifest_url}"))?
+        .error_for_status()
+        .context("Manifest endpoint returned HTTP error")?
+        .text()
+        .await?;
+    parse_and_verify_manifest(&body, public_key)
+}
+
+fn journal_path(target_dir: &Path) -> PathBuf {
+    target_dir.join("download-state.json")
+}
+
+pub fn load_or_init_journal(
+    manifest: &GameManifestV2,
+    target_dir: &Path,
+    chunk_size: u64,
+) -> Result<DownloadStateJournal> {
+    let jpath = journal_path(target_dir);
+    let existing = fs::read(&jpath)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<DownloadStateJournal>(&b).ok())
+        .filter(|j| j.game_id == manifest.game_id && j.roots_hash == manifest.roots_hash);
+
+    let mut files = BTreeMap::new();
+    for mf in &manifest.files {
+        let mut entry = existing
+            .as_ref()
+            .and_then(|j| j.files.get(&mf.path))
+            .cloned()
+            .unwrap_or_else(|| FileJournalEntry {
+                path: mf.path.clone(),
+                size: mf.size,
+                sha256: mf.sha256.clone(),
+                status: FileJournalStatus::Pending,
+                chunk_size,
+                completed_chunks: Vec::new(),
+                chunk_progress: BTreeMap::new(),
+                bytes_committed: 0,
+            });
+        entry.size = mf.size;
+        entry.sha256 = mf.sha256.clone();
+        if entry.chunk_size == 0 {
+            entry.chunk_size = chunk_size;
+        }
+        // Check if final target already exists with matching hash
+        if let Ok(final_path) = safe_join(target_dir, &mf.path) {
+            if let Ok(meta) = fs::metadata(&final_path) {
+                if meta.len() == mf.size {
+                    if let Ok(actual) = sha256_file_hex(&final_path) {
+                        if actual == mf.sha256 {
+                            entry.status = FileJournalStatus::Verified;
+                            entry.bytes_committed = mf.size;
+                        }
+                    }
+                }
+            }
+        }
+        files.insert(mf.path.clone(), entry);
+    }
+
+    Ok(DownloadStateJournal {
+        version: 2,
+        game_id: manifest.game_id.clone(),
+        data_version: manifest.data_version.clone(),
+        roots_hash: manifest.roots_hash.clone(),
+        files,
+        updated_at_ms: now_unix_ms(),
+    })
+}
+
+pub fn save_journal(target_dir: &Path, journal: &mut DownloadStateJournal) -> Result<()> {
+    journal.updated_at_ms = now_unix_ms();
+    let encoded = serde_json::to_vec_pretty(journal)?;
+    atomic_write_bytes(&journal_path(target_dir), &encoded)
+}
+
+pub fn journal_committed_bytes(journal: &DownloadStateJournal) -> u64 {
+    journal.files.values().map(|f| f.bytes_committed.min(f.size)).sum()
+}
+
+pub fn quarantine_file(target_dir: &Path, source_file: &Path, logical_rel_path: &str) -> Result<PathBuf> {
+    let qdir = target_dir.join(".quarantine");
+    fs::create_dir_all(&qdir)?;
+    let safe_name = logical_rel_path.replace(['/', '\\', ':'], "_");
+    let ts = now_unix_ms();
+    let dest = qdir.join(format!("{ts}-{safe_name}"));
+    if source_file.exists() {
+        fs::rename(source_file, &dest).or_else(|_| -> Result<()> {
+            fs::copy(source_file, &dest)?;
+            fs::remove_file(source_file)?;
+            Ok(())
+        })?;
+    }
+    Ok(dest)
+}
+
+fn part_path_for(target_dir: &Path, rel_path: &str) -> Result<PathBuf> {
+    let base = safe_join(target_dir, rel_path)?;
+    let mut name = base
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".part");
+    Ok(base.with_file_name(name))
+}
+
+fn backoff_with_jitter(base: Duration, attempt: u32) -> Duration {
+    let shift = attempt.min(3);
+    let mul = 1u64 << shift;
+    let base_ms = (base.as_millis() as u64).saturating_mul(mul);
+    let mut buf = [0u8; 2];
+    let _ = SystemRandom::new().fill(&mut buf);
+    let jitter_pct = u64::from(buf[0]) % 26; // 0..=25%
+    let total_ms = base_ms.saturating_add(base_ms.saturating_mul(jitter_pct) / 100);
+    Duration::from_millis(total_ms)
+}
+
+fn is_storage_full_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::StorageFull
+                || matches!(io_err.raw_os_error(), Some(112 | 39 | 28))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug)]
+enum ChunkTransferError {
+    Aborted,
+    DiskFull { deficit_bytes: u64 },
+    NetworkOrServer(String),
+}
+
+async fn ensure_space_for_chunk(
+    space_provider: &dyn DiskSpaceProvider,
+    target_dir: &Path,
+    needed_bytes: u64,
+) -> std::result::Result<(), ChunkTransferError> {
+    let avail = space_provider
+        .available_bytes(target_dir)
+        .unwrap_or(u64::MAX);
+    if avail < needed_bytes {
+        Err(ChunkTransferError::DiskFull {
+            deficit_bytes: needed_bytes.saturating_sub(avail),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+async fn probe_host_alive(client: &Client, url: &str) -> bool {
+    let res = client
+        .head(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    match res {
+        Ok(r) if r.status().is_success() || r.status().as_u16() == 206 => true,
+        Ok(r) if r.status().as_u16() == 405 => client
+            .get(url)
+            .header("Range", "bytes=0-0")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .is_ok_and(|g| g.status().is_success() || g.status().as_u16() == 206),
+        _ => false,
+    }
+}
+
+struct SharedTransferState<'a, F: FnMut(DownloadProgressEvent)> {
+    pfile: File,
+    journal: &'a mut DownloadStateJournal,
+    pool: &'a mut HostHealthPool,
+    bytes_transferred: &'a mut u64,
+    mirror_switches: &'a mut u32,
+    retry_count: &'a mut u32,
+    last_host_used: &'a mut String,
+    on_progress: &'a mut F,
+}
+
+async fn transfer_single_chunk<F>(
+    chunk_idx: u64,
+    mf: &ManifestFile,
+    mirrors: &[ManifestMirror],
+    mirror_offset: usize,
+    chunk_size: u64,
+    files_done: usize,
+    files_total: usize,
+    total_manifest_bytes: u64,
+    target_dir: &Path,
+    client: &Client,
+    cfg: &DownloaderConfig,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    shared: &tokio::sync::Mutex<SharedTransferState<'_, F>>,
+) -> std::result::Result<(), ChunkTransferError>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    let chunk_start = chunk_idx * chunk_size;
+    let chunk_end_excl = ((chunk_idx + 1) * chunk_size).min(mf.size);
+    let chunk_total_len = chunk_end_excl - chunk_start;
+
+    let mut chunk_offset = {
+        let guard = shared.lock().await;
+        guard
+            .journal
+            .files
+            .get(&mf.path)
+            .and_then(|e| e.chunk_progress.get(&chunk_idx).copied())
+            .unwrap_or(0)
+            .min(chunk_total_len)
+    };
+
+    let remaining_chunk = chunk_total_len.saturating_sub(chunk_offset);
+    ensure_space_for_chunk(&*cfg.space_provider, target_dir, remaining_chunk).await?;
+
+    let mut chunk_done = chunk_offset == chunk_total_len;
+    let mut mirror_attempts = 0usize;
+
+    while !chunk_done && mirror_attempts < mirrors.len() {
+        let m_idx = (mirror_offset + mirror_attempts) % mirrors.len();
+        let mirror = &mirrors[m_idx];
+        let host_key = HostHealthPool::host_key(&mirror.url);
+
+        let (cooled, need_probe) = {
+            let guard = shared.lock().await;
+            (
+                guard.pool.is_in_cooldown(&host_key),
+                guard.pool.needs_half_open_probe(&host_key),
+            )
+        };
+
+        if cooled {
+            mirror_attempts += 1;
+            continue;
+        }
+        if need_probe {
+            if probe_host_alive(client, &mirror.url).await {
+                let mut guard = shared.lock().await;
+                guard.pool.record_success(&host_key);
+            } else {
+                let mut guard = shared.lock().await;
+                let _ = guard.pool.record_failure(&host_key);
+                mirror_attempts += 1;
+                continue;
+            }
+        }
+
+        let mut host_succeeded = false;
+        for retry in 0..cfg.retries_per_host {
+            if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+                return Err(ChunkTransferError::Aborted);
+            }
+            if retry > 0 {
+                {
+                    let mut guard = shared.lock().await;
+                    *guard.retry_count = guard.retry_count.saturating_add(1);
+                }
+                tokio::time::sleep(backoff_with_jitter(cfg.backoff_base, retry - 1)).await;
+            }
+
+            let req_start = chunk_start + chunk_offset;
+            let req_end_incl = chunk_end_excl - 1;
+            let resp_res = client
+                .get(&mirror.url)
+                .header("Range", format!("bytes={req_start}-{req_end_incl}"))
+                .timeout(cfg.request_timeout)
+                .send()
+                .await;
+
+            let resp = match resp_res {
+                Ok(r) if r.status().as_u16() == 206 || r.status().is_success() => r,
+                Ok(r) => {
+                    let status_u16 = r.status().as_u16();
+                    let mut guard = shared.lock().await;
+                    let tripped = guard.pool.record_failure(&host_key);
+                    if tripped || status_u16 == 404 || status_u16 == 403 {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    let mut guard = shared.lock().await;
+                    let tripped = guard.pool.record_failure(&host_key);
+                    if tripped {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let is_full_body_fallback = resp.status().as_u16() == 200 && req_start > 0;
+            let mut stream = resp.bytes_stream();
+            if is_full_body_fallback {
+                chunk_offset = 0;
+            }
+
+            let mut stream_err = false;
+            let mut stream_position = chunk_start + chunk_offset;
+            while let Some(next_item) = stream.next().await {
+                if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+                    let mut guard = shared.lock().await;
+                    let _ = guard.pfile.flush();
+                    let _ = save_journal(target_dir, guard.journal);
+                    return Err(ChunkTransferError::Aborted);
+                }
+                match next_item {
+                    Ok(bytes) => {
+                        let mut slice: &[u8] = &bytes;
+                        if is_full_body_fallback && stream_position < req_start {
+                            let to_skip = (req_start - stream_position) as usize;
+                            if to_skip >= slice.len() {
+                                stream_position += slice.len() as u64;
+                                continue;
+                            }
+                            slice = &slice[to_skip..];
+                            stream_position += to_skip as u64;
+                        }
+                        let max_remaining = (chunk_end_excl - (chunk_start + chunk_offset)) as usize;
+                        let write_slice = &slice[..slice.len().min(max_remaining)];
+                        if write_slice.is_empty() {
+                            if chunk_start + chunk_offset >= chunk_end_excl {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        ensure_space_for_chunk(
+                            &*cfg.space_provider,
+                            target_dir,
+                            write_slice.len() as u64,
+                        )
+                        .await?;
+
+                        let written_now = write_slice.len() as u64;
+                        let write_pos = chunk_start + chunk_offset;
+                        {
+                            let mut guard = shared.lock().await;
+                            guard
+                                .pfile
+                                .seek(SeekFrom::Start(write_pos))
+                                .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+                            guard.pfile.write_all(write_slice).map_err(|e| {
+                                let wrapped = anyhow!(e);
+                                if is_storage_full_error(&wrapped) {
+                                    ChunkTransferError::DiskFull {
+                                        deficit_bytes: remaining_chunk,
+                                    }
+                                } else {
+                                    ChunkTransferError::NetworkOrServer(wrapped.to_string())
+                                }
+                            })?;
+                            guard
+                                .pfile
+                                .flush()
+                                .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+
+                            chunk_offset += written_now;
+                            stream_position += written_now;
+                            *guard.bytes_transferred = guard.bytes_transferred.saturating_add(written_now);
+
+                            if let Some(entry) = guard.journal.files.get_mut(&mf.path) {
+                                entry.status = FileJournalStatus::Partial;
+                                entry.chunk_progress.insert(chunk_idx, chunk_offset);
+                                entry.bytes_committed = entry
+                                    .completed_chunks
+                                    .iter()
+                                    .map(|&idx| {
+                                        let s = idx * chunk_size;
+                                        let e = ((idx + 1) * chunk_size).min(mf.size);
+                                        e - s
+                                    })
+                                    .sum::<u64>()
+                                    .saturating_add(entry.chunk_progress.values().copied().sum::<u64>());
+                            }
+                            let _ = save_journal(target_dir, guard.journal);
+                            let committed = journal_committed_bytes(guard.journal);
+                            (guard.on_progress)(DownloadProgressEvent {
+                                current_file: mf.path.clone(),
+                                files_done,
+                                files_total,
+                                bytes_done: committed,
+                                total_bytes: total_manifest_bytes,
+                                active_host: host_key.clone(),
+                                stage: "downloading".to_owned(),
+                            });
+                        }
+
+                        if chunk_offset >= chunk_total_len {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        stream_err = true;
+                        break;
+                    }
+                }
+            }
+
+            if !stream_err && chunk_offset >= chunk_total_len {
+                host_succeeded = true;
+                let mut guard = shared.lock().await;
+                guard.pool.record_success(&host_key);
+                if !guard.last_host_used.is_empty()
+                    && *guard.last_host_used != mirror.url
+                    && !HostHealthPool::host_key(guard.last_host_used).eq_ignore_ascii_case(&host_key)
+                {
+                    *guard.mirror_switches = guard.mirror_switches.saturating_add(1);
+                }
+                *guard.last_host_used = mirror.url.clone();
+
+                if let Some(entry) = guard.journal.files.get_mut(&mf.path) {
+                    entry.chunk_progress.remove(&chunk_idx);
+                    if !entry.completed_chunks.contains(&chunk_idx) {
+                        entry.completed_chunks.push(chunk_idx);
+                        entry.completed_chunks.sort_unstable();
+                    }
+                    entry.bytes_committed = entry
+                        .completed_chunks
+                        .iter()
+                        .map(|&idx| {
+                            let s = idx * chunk_size;
+                            let e = ((idx + 1) * chunk_size).min(mf.size);
+                            e - s
+                        })
+                        .sum::<u64>()
+                        .saturating_add(entry.chunk_progress.values().copied().sum::<u64>());
+                }
+                let _ = save_journal(target_dir, guard.journal);
+                chunk_done = true;
+                break;
+            } else {
+                let mut guard = shared.lock().await;
+                let _ = guard.pool.record_failure(&host_key);
+            }
+        }
+
+        if !host_succeeded {
+            let mut guard = shared.lock().await;
+            let prev = HostHealthPool::host_key(guard.last_host_used);
+            if (!prev.is_empty() && prev != host_key) || mirrors.len() > 1 {
+                *guard.mirror_switches = guard.mirror_switches.saturating_add(1);
+            }
+            mirror_attempts += 1;
+        }
+    }
+
+    if !chunk_done {
+        return Err(ChunkTransferError::NetworkOrServer(format!(
+            "All mirrors exhausted while downloading {} chunk {}",
+            mf.path, chunk_idx
+        )));
+    }
+    Ok(())
+}
+
+async fn download_single_file_resumable<F>(
+    client: &Client,
+    mf: &ManifestFile,
+    target_dir: &Path,
+    cfg: &DownloaderConfig,
+    pool: &mut HostHealthPool,
+    journal: &mut DownloadStateJournal,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    files_done: usize,
+    files_total: usize,
+    total_manifest_bytes: u64,
+    bytes_transferred_acc: &mut u64,
+    mirror_switches: &mut u32,
+    retry_count: &mut u32,
+    last_host_used: &mut String,
+    quarantined_files: &mut Vec<String>,
+    on_progress: &mut F,
+) -> std::result::Result<(), ChunkTransferError>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    let final_path = safe_join(target_dir, &mf.path)
+        .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+    if let Some(parent) = final_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+    }
+
+    if final_path.is_file() {
+        if let Ok(meta) = fs::metadata(&final_path) {
+            if meta.len() == mf.size && sha256_file_hex(&final_path).ok().as_deref() == Some(mf.sha256.as_str()) {
+                if let Some(entry) = journal.files.get_mut(&mf.path) {
+                    entry.status = FileJournalStatus::Verified;
+                    entry.bytes_committed = mf.size;
+                }
+                let _ = save_journal(target_dir, journal);
+                return Ok(());
+            }
+        }
+        if let Ok(qpath) = quarantine_file(target_dir, &final_path, &mf.path) {
+            quarantined_files.push(qpath.to_string_lossy().into_owned());
+        }
+    }
+
+    let part_path = part_path_for(target_dir, &mf.path)
+        .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+    if let Some(parent) = part_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+    }
+
+    let mut mirrors: Vec<ManifestMirror> = mf.mirrors.clone();
+    mirrors.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.url.as_bytes().cmp(b.url.as_bytes()))
+    });
+
+    if mf.size == 0 {
+        let empty = File::create(&part_path)
+            .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+        drop(empty);
+        let actual = sha256_file_hex(&part_path)
+            .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+        if actual == mf.sha256 {
+            fs::rename(&part_path, &final_path)
+                .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+            if let Some(entry) = journal.files.get_mut(&mf.path) {
+                entry.status = FileJournalStatus::Verified;
+                entry.bytes_committed = 0;
+            }
+            let _ = save_journal(target_dir, journal);
+            return Ok(());
+        }
+        return Err(ChunkTransferError::NetworkOrServer("Zero-byte hash mismatch".to_owned()));
+    }
+
+    let chunk_size = journal
+        .files
+        .get(&mf.path)
+        .map(|e| e.chunk_size)
+        .filter(|&c| c > 0)
+        .unwrap_or(cfg.chunk_size.max(1024));
+
+    let num_chunks = mf.size.div_ceil(chunk_size);
+    let mut mirror_offset: usize = 0;
+    let concurrency = cfg.max_concurrency.max(1);
+
+    let max_quarantine_rounds = mirrors.len().saturating_add(1).max(2);
+    for _round in 0..max_quarantine_rounds {
+        let pfile = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| {
+                let err = anyhow!(e);
+                if is_storage_full_error(&err) {
+                    ChunkTransferError::DiskFull { deficit_bytes: mf.size }
+                } else {
+                    ChunkTransferError::NetworkOrServer(err.to_string())
+                }
+            })?;
+
+        let existing_part_len = pfile.metadata().map(|m| m.len()).unwrap_or(0);
+        if let Some(entry) = journal.files.get_mut(&mf.path) {
+            entry.completed_chunks.retain(|&idx| {
+                let end = ((idx + 1).saturating_mul(chunk_size)).min(mf.size);
+                existing_part_len >= end
+            });
+            let done_set: BTreeSet<u64> = entry.completed_chunks.iter().copied().collect();
+            entry.chunk_progress.retain(|&idx, off| {
+                if done_set.contains(&idx) {
+                    return false;
+                }
+                let start = idx.saturating_mul(chunk_size);
+                *off > 0 && existing_part_len >= start.saturating_add(*off)
+            });
+            entry.bytes_committed = entry
+                .completed_chunks
+                .iter()
+                .map(|&idx| {
+                    let s = idx * chunk_size;
+                    let e = ((idx + 1) * chunk_size).min(mf.size);
+                    e - s
+                })
+                .sum::<u64>()
+                .saturating_add(entry.chunk_progress.values().copied().sum::<u64>());
+            if entry.bytes_committed > 0 {
+                entry.status = FileJournalStatus::Partial;
+            }
+        }
+        let _ = save_journal(target_dir, journal);
+
+        let completed_set: BTreeSet<u64> = journal
+            .files
+            .get(&mf.path)
+            .map(|e| e.completed_chunks.iter().copied().collect())
+            .unwrap_or_default();
+
+        let pending_chunks: Vec<u64> = (0..num_chunks)
+            .filter(|idx| !completed_set.contains(idx))
+            .collect();
+
+        let round_mirror_offset = mirror_offset;
+        {
+            let shared = tokio::sync::Mutex::new(SharedTransferState {
+                pfile,
+                journal,
+                pool,
+                bytes_transferred: bytes_transferred_acc,
+                mirror_switches,
+                retry_count,
+                last_host_used,
+                on_progress,
+            });
+
+            {
+                let mut futs = futures_util::stream::iter(pending_chunks.into_iter().map(|chunk_idx| {
+                    transfer_single_chunk(
+                        chunk_idx,
+                        mf,
+                        &mirrors,
+                        round_mirror_offset,
+                        chunk_size,
+                        files_done,
+                        files_total,
+                        total_manifest_bytes,
+                        target_dir,
+                        client,
+                        cfg,
+                        cancel_flag,
+                        &shared,
+                    )
+                }))
+                .buffer_unordered(concurrency);
+
+                while let Some(chunk_res) = futs.next().await {
+                    chunk_res?;
+                }
+            }
+
+            let mut shared_state = shared.into_inner();
+            shared_state
+                .pfile
+                .flush()
+                .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+            drop(shared_state.pfile);
+        }
+
+        let part_meta = fs::metadata(&part_path)
+            .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+        let part_sha = sha256_file_hex(&part_path)
+            .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+
+        if part_meta.len() == mf.size && part_sha == mf.sha256 {
+            if final_path.exists() {
+                let _ = fs::remove_file(&final_path);
+            }
+            fs::rename(&part_path, &final_path)
+                .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+            if let Some(entry) = journal.files.get_mut(&mf.path) {
+                entry.status = FileJournalStatus::Verified;
+                entry.bytes_committed = mf.size;
+            }
+            let _ = save_journal(target_dir, journal);
+            return Ok(());
+        }
+
+        let bad_host = HostHealthPool::host_key(last_host_used);
+        if !bad_host.is_empty() {
+            pool.record_failure(&bad_host);
+        }
+        let qpath = quarantine_file(target_dir, &part_path, &format!("{}.part", mf.path))
+            .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+        quarantined_files.push(qpath.to_string_lossy().into_owned());
+        if let Some(entry) = journal.files.get_mut(&mf.path) {
+            entry.status = FileJournalStatus::Quarantined;
+            entry.completed_chunks.clear();
+            entry.chunk_progress.clear();
+            entry.bytes_committed = 0;
+        }
+        let _ = save_journal(target_dir, journal);
+        if mirrors.len() > 1 {
+            mirror_offset = (mirror_offset + 1) % mirrors.len();
+            *mirror_switches = mirror_switches.saturating_add(1);
+        }
+    }
+
+    Err(ChunkTransferError::NetworkOrServer(format!(
+        "File {} failed integrity verification after quarantine retries",
+        mf.path
+    )))
+}
+
+pub async fn download_game_data<F>(
+    client: &Client,
+    manifest: &GameManifestV2,
+    public_key: &[u8; 32],
+    target_dir: &Path,
+    mode: DownloadMode,
+    cfg: &DownloaderConfig,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: F,
+) -> Result<DownloadOutcome>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    verify_manifest_v2(manifest, public_key)?;
+
+    // Check minClientVersion before transferring any byte of data
+    let ver_status = check_min_client_version(&cfg.current_client_version, &manifest.min_client_version)?;
+    if ver_status.update_required {
+        return Ok(DownloadOutcome {
+            status: "update_required".to_owned(),
+            degradation_step: 1,
+            verify_result: "failed".to_owned(),
+            files_verified: 0,
+            files_deferred: 0,
+            files_repaired: 0,
+            bytes_transferred: 0,
+            total_bytes: manifest.total_bytes,
+            mirror_switches: 0,
+            retry_count: 0,
+            host_used: "none".to_owned(),
+            quarantined_files: Vec::new(),
+            deficit_bytes: None,
+            message_en: format!(
+                "Setup update required: current version {} is below manifest minimum {}.",
+                ver_status.current_version, ver_status.min_required_version
+            ),
+            message_ar: format!(
+                "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}.",
+                ver_status.current_version, ver_status.min_required_version
+            ),
+        });
+    }
+
+    fs::create_dir_all(target_dir)?;
+
+    // D4 pre-flight step (3): FAT32 check
+    let fs_name = cfg
+        .fs_checker
+        .filesystem_name(target_dir)
+        .unwrap_or_else(|_| "UNKNOWN".to_owned());
+    if is_fat32_or_fat(&fs_name) {
+        let check = validate_target_filesystem(&fs_name);
+        return Ok(DownloadOutcome {
+            status: "rejected_fat32".to_owned(),
+            degradation_step: 1,
+            verify_result: "failed".to_owned(),
+            files_verified: 0,
+            files_deferred: 0,
+            files_repaired: 0,
+            bytes_transferred: 0,
+            total_bytes: manifest.total_bytes,
+            mirror_switches: 0,
+            retry_count: 0,
+            host_used: "none".to_owned(),
+            quarantined_files: Vec::new(),
+            deficit_bytes: None,
+            message_en: check.detail_en,
+            message_ar: check.detail_ar,
+        });
+    }
+
+    let mut journal = load_or_init_journal(manifest, target_dir, cfg.chunk_size)?;
+    save_journal(target_dir, &mut journal)?;
+
+    let selected_files: Vec<&ManifestFile> = manifest
+        .files
+        .iter()
+        .filter(|f| mode == DownloadMode::Full || f.critical)
+        .collect();
+    let selected_total_bytes: u64 = selected_files.iter().map(|f| f.size).sum();
+
+    // D4 pre-flight step (1): disk space gate with 10% headroom, journal-aware
+    let already_committed = journal_committed_bytes(&journal);
+    let required_with_headroom = selected_total_bytes.saturating_add(selected_total_bytes.div_ceil(10));
+    let remaining_needed = required_with_headroom.saturating_sub(already_committed);
+    let avail = cfg.space_provider.available_bytes(target_dir).unwrap_or(0);
+    if avail < remaining_needed {
+        let deficit = remaining_needed.saturating_sub(avail);
+        let deficit_gb = format_gb(deficit).max(0.01);
+        return Ok(DownloadOutcome {
+            status: "paused_disk_full".to_owned(),
+            degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else { 1 },
+            verify_result: "failed".to_owned(),
+            files_verified: 0,
+            files_deferred: 0,
+            files_repaired: 0,
+            bytes_transferred: 0,
+            total_bytes: selected_total_bytes,
+            mirror_switches: 0,
+            retry_count: 0,
+            host_used: "none".to_owned(),
+            quarantined_files: Vec::new(),
+            deficit_bytes: Some(deficit),
+            message_en: format!(
+                "Insufficient disk space. Free up {deficit_gb:.2} GB on the target NTFS drive and click Resume — your partial progress is saved."
+            ),
+            message_ar: format!(
+                "المساحة على القرص غير كافية. حرّر {deficit_gb:.2} غيغابايت ثم اضغط استئناف — ملفاتك المحمّلة محفوظة ولن تبدأ من الصفر."
+            ),
+        });
+    }
+
+    // D4 pre-flight step (2): 5s reachability probes across unique mirrors
+    let mut seen_hosts = BTreeSet::new();
+    let mut probe_urls = Vec::new();
+    for mf in &selected_files {
+        for m in &mf.mirrors {
+            let k = HostHealthPool::host_key(&m.url);
+            if seen_hosts.insert(k) {
+                probe_urls.push(m.url.clone());
+            }
+        }
+    }
+    let _probes = probe_mirrors(client, &probe_urls).await;
+
+    let mut pool = HostHealthPool::new(cfg.breaker_threshold, cfg.breaker_cooldown);
+    let mut bytes_transferred = 0u64;
+    let mut mirror_switches = 0u32;
+    let mut retry_count = 0u32;
+    let mut last_host_used = selected_files
+        .first()
+        .and_then(|f| f.mirrors.first())
+        .map(|m| m.url.clone())
+        .unwrap_or_else(|| "none".to_owned());
+    let mut quarantined_files = Vec::new();
+
+    if mode == DownloadMode::CriticalOnly {
+        for mf in manifest.files.iter().filter(|f| !f.critical) {
+            if let Some(entry) = journal.files.get_mut(&mf.path) {
+                if entry.status != FileJournalStatus::Verified {
+                    entry.status = FileJournalStatus::Deferred;
+                }
+            }
+        }
+        save_journal(target_dir, &mut journal)?;
+    }
+
+    let total_files = selected_files.len();
+    for (idx, mf) in selected_files.iter().enumerate() {
+        let res = download_single_file_resumable(
+            client,
+            mf,
+            target_dir,
+            cfg,
+            &mut pool,
+            &mut journal,
+            cancel_flag,
+            idx,
+            total_files,
+            selected_total_bytes,
+            &mut bytes_transferred,
+            &mut mirror_switches,
+            &mut retry_count,
+            &mut last_host_used,
+            &mut quarantined_files,
+            &mut on_progress,
+        )
+        .await;
+
+        if let Err(err) = res {
+            save_journal(target_dir, &mut journal)?;
+            return match err {
+                ChunkTransferError::DiskFull { deficit_bytes } => {
+                    let deficit_gb = format_gb(deficit_bytes).max(0.01);
+                    Ok(DownloadOutcome {
+                        status: "paused_disk_full".to_owned(),
+                        degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else if mirror_switches > 0 { 2 } else { 1 },
+                        verify_result: "failed".to_owned(),
+                        files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+                        files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+                        files_repaired: 0,
+                        bytes_transferred,
+                        total_bytes: selected_total_bytes,
+                        mirror_switches,
+                        retry_count,
+                        host_used: sanitize_host_label(&last_host_used),
+                        quarantined_files,
+                        deficit_bytes: Some(deficit_bytes),
+                        message_en: format!(
+                            "Download paused because the drive filled up. Free up {deficit_gb:.2} GB and resume — .part files were preserved."
+                        ),
+                        message_ar: format!(
+                            "توقف التحميل لامتلاء القرص. حرّر {deficit_gb:.2} غيغابايت ثم استأنف التحميل — تم حفظ التقدم."
+                        ),
+                    })
+                }
+                ChunkTransferError::Aborted => Ok(DownloadOutcome {
+                    status: "paused_aborted".to_owned(),
+                    degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else { 1 },
+                    verify_result: "failed".to_owned(),
+                    files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+                    files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+                    files_repaired: 0,
+                    bytes_transferred,
+                    total_bytes: selected_total_bytes,
+                    mirror_switches,
+                    retry_count,
+                    host_used: sanitize_host_label(&last_host_used),
+                    quarantined_files,
+                    deficit_bytes: None,
+                    message_en: "Download paused cleanly; resume anytime from saved progress.".to_owned(),
+                    message_ar: "تم إيقاف التحميل مؤقتاً مع حفظ التقدم للاستئناف لاحقاً.".to_owned(),
+                }),
+                ChunkTransferError::NetworkOrServer(msg) => Ok(DownloadOutcome {
+                    status: "failed".to_owned(),
+                    degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else if mirror_switches > 0 { 2 } else { 1 },
+                    verify_result: "failed".to_owned(),
+                    files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+                    files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+                    files_repaired: 0,
+                    bytes_transferred,
+                    total_bytes: selected_total_bytes,
+                    mirror_switches,
+                    retry_count,
+                    host_used: sanitize_host_label(&last_host_used),
+                    quarantined_files,
+                    deficit_bytes: None,
+                    message_en: format!(
+                        "Could not complete full download ({msg}). Try Selective Critical Download, Repair/Verify, Existing Folder, or Offline Package."
+                    ),
+                    message_ar: "تعذر إكمال التحميل الكامل. يمكنك تجربة تحميل الملفات الأساسية فقط، أو الإصلاح، أو اختيار مجلد محلي جاهز."
+                        .to_owned(),
+                }),
+            };
+        }
+    }
+
+    let files_verified = journal
+        .files
+        .values()
+        .filter(|e| e.status == FileJournalStatus::Verified)
+        .count();
+    let files_deferred = journal
+        .files
+        .values()
+        .filter(|e| e.status == FileJournalStatus::Deferred)
+        .count();
+
+    let (status, degradation_step, verify_result) = if mode == DownloadMode::CriticalOnly && files_deferred > 0 {
+        ("selective_completed".to_owned(), 3, "selective".to_owned())
+    } else if !quarantined_files.is_empty() {
+        ("completed".to_owned(), if mirror_switches > 0 { 2 } else { 4 }, "repaired".to_owned())
+    } else if mirror_switches > 0 {
+        ("completed".to_owned(), 2, "ok".to_owned())
+    } else {
+        ("completed".to_owned(), 1, "ok".to_owned())
+    };
+
+    let clean_host = sanitize_host_label(&last_host_used);
+    if let Some(api_base) = &cfg.api_base {
+        let report = TelemetryReport {
+            game_id: manifest.game_id.clone(),
+            app_version: cfg.current_client_version.clone(),
+            data_version: Some(manifest.data_version.clone()),
+            host_used: clean_host.clone(),
+            bytes_downloaded: bytes_transferred,
+            mirror_switches,
+            retry_count,
+            verify_result: verify_result.clone(),
+            degradation_step,
+            os_summary: None,
+        };
+        let _ = send_telemetry(client, api_base, &report).await;
+    }
+
+    on_progress(DownloadProgressEvent {
+        current_file: String::new(),
+        files_done: total_files,
+        files_total: total_files,
+        bytes_done: selected_total_bytes,
+        total_bytes: selected_total_bytes,
+        active_host: clean_host.clone(),
+        stage: "done".to_owned(),
+    });
+
+    Ok(DownloadOutcome {
+        status,
+        degradation_step,
+        verify_result,
+        files_verified,
+        files_deferred,
+        files_repaired: quarantined_files.len(),
+        bytes_transferred,
+        total_bytes: selected_total_bytes,
+        mirror_switches,
+        retry_count,
+        host_used: clean_host,
+        quarantined_files,
+        deficit_bytes: None,
+        message_en: if files_deferred > 0 {
+            format!("Critical game files verified ({files_verified} ready, {files_deferred} optional deferred for later repair).")
+        } else {
+            format!("All {files_verified} game data files downloaded and SHA-256 verified.")
+        },
+        message_ar: if files_deferred > 0 {
+            format!("تم تحميل والتحقق من الملفات الأساسية ({files_verified} جاهز، و{files_deferred} اختياري لاحقاً).")
+        } else {
+            format!("تم تحميل جميع ملفات البيانات ({files_verified}) والتحقق من بصمتها بنجاح.")
+        },
+    })
+}
+
+/// D5 step 4 & D7: re-hashes all files on disk, quarantines corrupt files, and fetches ONLY missing, deferred, or corrupt files.
+pub async fn verify_and_repair<F>(
+    client: &Client,
+    manifest: &GameManifestV2,
+    public_key: &[u8; 32],
+    target_dir: &Path,
+    cfg: &DownloaderConfig,
+    refetch_missing: bool,
+    mut on_progress: F,
+) -> Result<VerifyRepairReport>
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    verify_manifest_v2(manifest, public_key)?;
+    fs::create_dir_all(target_dir)?;
+
+    let mut journal = load_or_init_journal(manifest, target_dir, cfg.chunk_size)?;
+    let mut pool = HostHealthPool::new(cfg.breaker_threshold, cfg.breaker_cooldown);
+    let mut verified_ok = 0usize;
+    let mut repaired = 0usize;
+    let mut fetched_deferred = 0usize;
+    let mut missing_unrepaired = 0usize;
+    let mut quarantined_files = Vec::new();
+    let mut bytes_transferred = 0u64;
+    let mut mirror_switches = 0u32;
+    let mut retry_count = 0u32;
+    let mut last_host = "local-verify".to_owned();
+
+    let total_files = manifest.files.len();
+    for (idx, mf) in manifest.files.iter().enumerate() {
+        let was_deferred = journal
+            .files
+            .get(&mf.path)
+            .is_some_and(|e| e.status == FileJournalStatus::Deferred);
+        let dest = safe_join(target_dir, &mf.path)?;
+
+        let mut needs_fetch = false;
+        let mut was_corrupt = false;
+        if dest.is_file() {
+            let meta = fs::metadata(&dest)?;
+            let sha = sha256_file_hex(&dest)?;
+            if meta.len() == mf.size && sha == mf.sha256 {
+                verified_ok += 1;
+                if let Some(entry) = journal.files.get_mut(&mf.path) {
+                    entry.status = FileJournalStatus::Verified;
+                    entry.bytes_committed = mf.size;
+                }
+            } else {
+                let q = quarantine_file(target_dir, &dest, &mf.path)?;
+                quarantined_files.push(q.to_string_lossy().into_owned());
+                was_corrupt = true;
+                needs_fetch = true;
+                if let Some(entry) = journal.files.get_mut(&mf.path) {
+                    entry.status = FileJournalStatus::Quarantined;
+                    entry.completed_chunks.clear();
+                    entry.chunk_progress.clear();
+                    entry.bytes_committed = 0;
+                }
+            }
+        } else {
+            needs_fetch = true;
+        }
+
+        if needs_fetch {
+            if refetch_missing {
+                let res = download_single_file_resumable(
+                    client,
+                    mf,
+                    target_dir,
+                    cfg,
+                    &mut pool,
+                    &mut journal,
+                    None,
+                    idx,
+                    total_files,
+                    manifest.total_bytes,
+                    &mut bytes_transferred,
+                    &mut mirror_switches,
+                    &mut retry_count,
+                    &mut last_host,
+                    &mut quarantined_files,
+                    &mut on_progress,
+                )
+                .await;
+                match res {
+                    Ok(()) => {
+                        if was_corrupt {
+                            repaired += 1;
+                        } else if was_deferred {
+                            fetched_deferred += 1;
+                        } else {
+                            repaired += 1;
+                        }
+                    }
+                    Err(_) => {
+                        missing_unrepaired += 1;
+                    }
+                }
+            } else {
+                missing_unrepaired += 1;
+            }
+        }
+    }
+
+    save_journal(target_dir, &mut journal)?;
+    let ok = missing_unrepaired == 0;
+    let verify_result = if !ok {
+        "failed".to_owned()
+    } else if !refetch_missing && bytes_transferred == 0 {
+        "manual".to_owned()
+    } else if repaired > 0 || fetched_deferred > 0 {
+        "repaired".to_owned()
+    } else {
+        "ok".to_owned()
+    };
+
+    if let Some(api_base) = &cfg.api_base {
+        let _ = send_telemetry(
+            client,
+            api_base,
+            &TelemetryReport {
+                game_id: manifest.game_id.clone(),
+                app_version: cfg.current_client_version.clone(),
+                data_version: Some(manifest.data_version.clone()),
+                host_used: sanitize_host_label(&last_host),
+                bytes_downloaded: bytes_transferred,
+                mirror_switches,
+                retry_count,
+                verify_result,
+                degradation_step: if !refetch_missing { 5 } else { 4 },
+                os_summary: None,
+            },
+        )
+        .await;
+    }
+
+    Ok(VerifyRepairReport {
+        ok,
+        verified_ok,
+        repaired,
+        fetched_deferred,
+        missing_unrepaired,
+        quarantined_files,
+        bytes_transferred,
+        mirror_switches,
+        retry_count,
+        host_used: sanitize_host_label(&last_host),
+        message_en: if ok {
+            format!(
+                "Verification complete: {verified_ok} valid, {repaired} repaired, {fetched_deferred} deferred files fetched."
+            )
+        } else {
+            format!("{missing_unrepaired} file(s) still missing or damaged.")
+        },
+        message_ar: if ok {
+            format!(
+                "اكتمل الفحص والإصلاح: {verified_ok} سليم، {repaired} تم إصلاحه، {fetched_deferred} ملف إضافي تم إكماله."
+            )
+        } else {
+            format!("لا يزال هناك {missing_unrepaired} ملفات ناقصة أو تالفة.")
+        },
+    })
+}
+
+/// D5 step 5: writes a downloadable checklist of exact file paths, sizes, hashes, and mirror URLs.
+pub fn export_file_checklist(manifest: &GameManifestV2, out_path: &Path) -> Result<()> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "# Dukkan Games Data Checklist | gameId={} | dataVersion={} | totalBytes={} | rootsHash={}",
+        manifest.game_id, manifest.data_version, manifest.total_bytes, manifest.roots_hash
+    ));
+    lines.push("# Format: [CRITICAL|OPTIONAL]\tpath\tsize_bytes\tsha256\tprimary_url\tfallback_urls...".to_owned());
+    for f in &manifest.files {
+        let kind = if f.critical { "CRITICAL" } else { "OPTIONAL" };
+        let urls: Vec<&str> = f.mirrors.iter().map(|m| m.url.as_str()).collect();
+        lines.push(format!(
+            "{kind}\t{}\t{}\t{}\t{}",
+            f.path,
+            f.size,
+            f.sha256,
+            urls.join("\t")
+        ));
+    }
+    atomic_write_bytes(out_path, (lines.join("\n") + "\n").as_bytes())
+}
+
+/// D5 step 6: detects optional `dukkan-offline-data` package next to the setup executable.
+pub fn detect_offline_bundle(exe_dir: &Path, public_key: &[u8; 32]) -> OfflineBundleInfo {
+    let bundle_dir = exe_dir.join("dukkan-offline-data");
+    let manifest_path = bundle_dir.join("data-manifest.json");
+    if bundle_dir.is_dir() && manifest_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+            if let Ok(manifest) = parse_and_verify_manifest(&raw, public_key) {
+                return OfflineBundleInfo {
+                    found: true,
+                    bundle_dir: bundle_dir.to_string_lossy().into_owned(),
+                    has_manifest: true,
+                    game_id: Some(manifest.game_id),
+                    data_version: Some(manifest.data_version),
+                    file_count: manifest.files.len(),
+                    total_bytes: manifest.total_bytes,
+                };
+            }
+        }
+    }
+    OfflineBundleInfo {
+        found: false,
+        bundle_dir: bundle_dir.to_string_lossy().into_owned(),
+        has_manifest: manifest_path.is_file(),
+        game_id: None,
+        data_version: None,
+        file_count: 0,
+        total_bytes: 0,
+    }
+}
+
+/// D5 step 6: verifies and imports all valid files from an offline package directory into target_dir.
+pub fn import_offline_bundle(
+    bundle_dir: &Path,
+    target_dir: &Path,
+    public_key: &[u8; 32],
+    cfg: &DownloaderConfig,
+) -> Result<VerifyRepairReport> {
+    let manifest_path = bundle_dir.join("data-manifest.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .with_context(|| format!("Reading offline manifest {}", manifest_path.display()))?;
+    let manifest = parse_and_verify_manifest(&raw, public_key)?;
+
+    let fs_name = cfg
+        .fs_checker
+        .filesystem_name(target_dir)
+        .unwrap_or_else(|_| "UNKNOWN".to_owned());
+    ensure!(
+        !is_fat32_or_fat(&fs_name),
+        "{}",
+        validate_target_filesystem(&fs_name).detail_en
+    );
+    let avail = cfg.space_provider.available_bytes(target_dir).unwrap_or(0);
+    let req = manifest.total_bytes.saturating_add(manifest.total_bytes.div_ceil(10));
+    ensure!(
+        avail >= req,
+        "Insufficient disk space to import offline bundle"
+    );
+
+    fs::create_dir_all(target_dir)?;
+    let mut journal = load_or_init_journal(&manifest, target_dir, cfg.chunk_size)?;
+    let mut verified_ok = 0usize;
+    let mut missing_unrepaired = 0usize;
+    let mut quarantined_files = Vec::new();
+    let mut bytes_transferred = 0u64;
+
+    for mf in &manifest.files {
+        let src = safe_join(bundle_dir, &mf.path)?;
+        let dst = safe_join(target_dir, &mf.path)?;
+        if !src.is_file() {
+            missing_unrepaired += 1;
+            continue;
+        }
+        let meta = fs::metadata(&src)?;
+        let sha = sha256_file_hex(&src)?;
+        if meta.len() != mf.size || sha != mf.sha256 {
+            let qdir = target_dir.join(".quarantine");
+            let _ = fs::create_dir_all(&qdir);
+            let safe_name = mf.path.replace(['/', '\\', ':'], "_");
+            let qdst = qdir.join(format!("{}-{safe_name}", now_unix_ms()));
+            if fs::copy(&src, &qdst).is_ok() {
+                quarantined_files.push(qdst.to_string_lossy().into_owned());
+            }
+            missing_unrepaired += 1;
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp_dst = part_path_for(target_dir, &mf.path)?;
+        fs::copy(&src, &tmp_dst)?;
+        if sha256_file_hex(&tmp_dst)? != mf.sha256 {
+            bail!("Imported file failed post-copy SHA-256 check: {}", mf.path);
+        }
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::rename(&tmp_dst, &dst)?;
+        verified_ok += 1;
+        bytes_transferred = bytes_transferred.saturating_add(mf.size);
+        if let Some(entry) = journal.files.get_mut(&mf.path) {
+            entry.status = FileJournalStatus::Verified;
+            entry.bytes_committed = mf.size;
+        }
+    }
+
+    save_journal(target_dir, &mut journal)?;
+    let ok = missing_unrepaired == 0;
+    Ok(VerifyRepairReport {
+        ok,
+        verified_ok,
+        repaired: 0,
+        fetched_deferred: 0,
+        missing_unrepaired,
+        quarantined_files,
+        bytes_transferred,
+        mirror_switches: 0,
+        retry_count: 0,
+        host_used: "offline-bundle".to_owned(),
+        message_en: if ok {
+            format!("Imported and verified {verified_ok} offline bundle files.")
+        } else {
+            format!("Imported {verified_ok} files; {missing_unrepaired} missing or damaged.")
+        },
+        message_ar: if ok {
+            format!("تم استيراد والتحقق من {verified_ok} ملفات من الحزمة المدمجة بنجاح.")
+        } else {
+            format!("تم استيراد {verified_ok} ملفات، وتبقى {missing_unrepaired} ملفات تالفة أو ناقصة.")
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_canonical_node_generated_test_vector_with_embedded_key() {
+        let vector_raw = include_str!("../../tools/manifest/test-vector.json");
+        let parsed: serde_json::Value = serde_json::from_str(vector_raw).unwrap();
+        let manifest: GameManifestV2 = serde_json::from_value(parsed["manifest"].clone()).unwrap();
+        let payload = build_manifest_signing_payload(&manifest).unwrap();
+        assert_eq!(payload, parsed["signingPayload"].as_str().unwrap());
+        verify_manifest_v2(&manifest, MANIFEST_PUBLIC_KEY).unwrap();
+    }
+}

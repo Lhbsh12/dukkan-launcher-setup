@@ -1,0 +1,80 @@
+name: Build DukkanSetup.exe
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-setup:
+    runs-on: windows-latest
+    env:
+      ENABLE_AUTHENTICODE: ${{ vars.ENABLE_AUTHENTICODE || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Manifest v2 tests
+        run: node --test tools/manifest/manifest.test.mjs
+
+      - name: Run DukkanSetup Rust test suite
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build Tauri setup binary (release)
+        working-directory: src-tauri
+        env:
+          DUKKAN_SETUP_API_BASE: https://dukkangames.com
+        run: cargo build --release --locked
+
+      - name: Package DukkanSetup.exe and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item src-tauri/target/release/DukkanSetup.exe dist/DukkanSetup.exe -Force
+
+      - name: Optional Authenticode signing hook
+        if: env.ENABLE_AUTHENTICODE == 'true'
+        shell: pwsh
+        env:
+          AUTHENTICODE_PFX_BASE64: ${{ secrets.AUTHENTICODE_PFX_BASE64 }}
+          AUTHENTICODE_PFX_PASSWORD: ${{ secrets.AUTHENTICODE_PFX_PASSWORD }}
+        run: |
+          if (-not $env:AUTHENTICODE_PFX_BASE64) { throw 'ENABLE_AUTHENTICODE is true but AUTHENTICODE_PFX_BASE64 is unset.' }
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'dukkan-setup-signing.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:AUTHENTICODE_PFX_BASE64))
+          try {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found on runner.' }
+            & $signtool sign /f $pfxPath /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist/DukkanSetup.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $signtool verify /pa dist/DukkanSetup.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist/DukkanSetup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash *DukkanSetup.exe" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish Release artifacts on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/DukkanSetup.exe
+            dist/SHA256SUMS.txt

@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dukkan Games Setup</title>
+  <link rel="stylesheet" href="styles/theme.css">
+</head>
+<body>
+  <div class="wizard-shell">
+    <header class="wizard-header">
+      <div class="brand">
+        <img src="assets/logo.png" alt="Dukkan Games">
+        <div>
+          <strong data-i18n="appTitle">Dukkan Games Setup</strong>
+          <span class="version-pill" id="setup-version-badge">v1.0.0</span>
+        </div>
+      </div>
+
+      <div class="header-tools">
+        <nav class="step-pills" id="step-pills" aria-label="Setup steps"></nav>
+        <div class="lang-switch" role="group" aria-label="Language selector">
+          <button type="button" class="lang-btn" data-lang="en">EN</button>
+          <button type="button" class="lang-btn" data-lang="ar" lang="ar">العربية</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="wizard-main">
+      <!-- Screen 1: Language & Welcome -->
+      <section class="screen-card" data-screen="1">
+        <div class="eyebrow" data-i18n="s1Eyebrow">Step 1 of 6</div>
+        <h1 data-i18n="s1Title">Welcome to Dukkan Games Setup</h1>
+        <p class="lead" data-i18n="s1Lead">Install the bilingual Dukkan Whiskey launcher, verify your PC, and set up your game data safely with resume and integrity checks.</p>
+
+        <div class="choice-grid">
+          <button type="button" class="choice-card" id="welcome-lang-ar">
+            <strong>العربية</strong>
+            <span>واجهة عربية كاملة مع محاذاة من اليمين إلى اليسار</span>
+          </button>
+          <button type="button" class="choice-card" id="welcome-lang-en">
+            <strong>English</strong>
+            <span>Full English interface with left-to-right layout</span>
+          </button>
+        </div>
+
+        <div class="info-banner">
+          <p data-i18n="s1SecurityNote">Every executable and data package is verified with Ed25519 signatures and SHA-256 checksums before use.</p>
+          <button type="button" class="link-btn" id="btn-smartscreen-welcome" data-i18n="openSmartScreenGuide">SmartScreen &amp; SHA-256 Guide ↗</button>
+        </div>
+
+        <div class="screen-actions">
+          <span></span>
+          <button type="button" class="btn btn-primary" data-next="2" data-i18n="btnContinue">Continue</button>
+        </div>
+      </section>
+
+      <!-- Screen 2: 1-PC Activation Code -->
+      <section class="screen-card" data-screen="2" hidden>
+        <div class="eyebrow" data-i18n="s2Eyebrow">Step 2 of 6</div>
+        <h1 data-i18n="s2Title">Activate Your 1-PC License Code</h1>
+        <p class="lead" data-i18n="s2Lead">Enter the code provided with your Dukkan order. Your code binds to this PC only; re-running on the same PC always works.</p>
+
+        <div class="banner banner-success" id="cached-activation-banner" hidden>
+          <div>
+            <strong id="cached-activation-title"></strong>
+            <p id="cached-activation-detail"></p>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-use-cached" data-i18n="btnUseCached">Continue with Verified Code</button>
+        </div>
+
+        <form id="activation-form" class="field-stack">
+          <label for="activation-code-input" data-i18n="codeLabel">Activation Code (DKN-XXXX-XXXX-XXXX)</label>
+          <div class="input-row">
+            <input id="activation-code-input" type="text" autocomplete="off" spellcheck="false" maxlength="19" placeholder="DKN-XXXX-XXXX-XXXX" dir="ltr">
+            <button type="submit" class="btn btn-primary" id="btn-activate" data-i18n="btnActivate">Activate</button>
+          </div>
+          <p class="hint" data-i18n="codeHint">Unambiguous characters only (A–Z and 2–9 without 0/O/1/I/L).</p>
+        </form>
+
+        <div class="status-box" id="activation-status" aria-live="polite" hidden>
+          <p id="activation-status-text"></p>
+          <button type="button" class="btn btn-whatsapp" id="btn-activation-whatsapp" hidden data-i18n="btnContactWhatsApp">Contact WhatsApp Support ↗</button>
+        </div>
+
+        <div class="screen-actions">
+          <button type="button" class="btn btn-muted" data-prev="1" data-i18n="btnBack">Back</button>
+          <button type="button" class="btn btn-primary" id="btn-s2-next" data-next="3" disabled data-i18n="btnContinue">Continue</button>
+        </div>
+      </section>
+
+      <!-- Screen 3: System Check / Pre-flight -->
+      <section class="screen-card" data-screen="3" hidden>
+        <div class="eyebrow" data-i18n="s3Eyebrow">Step 3 of 6</div>
+        <h1 data-i18n="s3Title">System &amp; Storage Check</h1>
+        <p class="lead" data-i18n="s3Lead">Verifying Windows compatibility, graphics adapter, NTFS drive support, and free disk space.</p>
+
+        <div class="field-stack">
+          <label for="preflight-data-dir" data-i18n="gameFolderLabel">Game Data Folder (must be on NTFS)</label>
+          <div class="input-row">
+            <input id="preflight-data-dir" type="text" dir="ltr">
+            <button type="button" class="btn btn-muted" id="btn-browse-data-s3" data-i18n="btnBrowse">Browse…</button>
+            <button type="button" class="btn btn-muted" id="btn-recheck" data-i18n="btnRecheck">Re-check</button>
+          </div>
+        </div>
+
+        <div id="preflight-list" class="check-list" aria-live="polite"></div>
+
+        <div class="screen-actions">
+          <button type="button" class="btn btn-muted" data-prev="2" data-i18n="btnBack">Back</button>
+          <button type="button" class="btn btn-primary" id="btn-s3-next" data-next="4" disabled data-i18n="btnContinue">Continue</button>
+        </div>
+      </section>
+
+      <!-- Screen 4: Install / Update Dukkan Whiskey -->
+      <section class="screen-card" data-screen="4" hidden>
+        <div class="eyebrow" data-i18n="s4Eyebrow">Step 4 of 6</div>
+        <h1 data-i18n="s4Title">Install Dukkan Whiskey Launcher</h1>
+        <p class="lead" data-i18n="s4Lead">Downloads the signed public release from GitHub, verifies Ed25519 + SHA-256, and writes your language config.</p>
+
+        <div class="field-stack">
+          <label for="whiskey-install-dir" data-i18n="whiskeyDirLabel">Install Location</label>
+          <div class="input-row">
+            <input id="whiskey-install-dir" type="text" dir="ltr">
+            <button type="button" class="btn btn-muted" id="btn-browse-whiskey" data-i18n="btnBrowse">Browse…</button>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="chk-shortcuts" checked>
+          <span data-i18n="shortcutsLabel">Create Desktop &amp; Start Menu shortcuts</span>
+        </label>
+
+        <div class="progress-panel">
+          <div class="progress-track"><div class="progress-fill" id="whiskey-progress-bar"></div></div>
+          <div class="progress-meta">
+            <span id="whiskey-progress-stage" data-i18n="readyLabel">Ready</span>
+            <span id="whiskey-progress-pct">0%</span>
+          </div>
+        </div>
+
+        <div class="status-box" id="whiskey-status" aria-live="polite" hidden>
+          <p id="whiskey-status-text"></p>
+        </div>
+
+        <div class="inline-actions">
+          <button type="button" class="btn btn-primary" id="btn-install-whiskey" data-i18n="btnInstallWhiskey">Download &amp; Verify Whiskey</button>
+        </div>
+
+        <div class="screen-actions">
+          <button type="button" class="btn btn-muted" data-prev="3" data-i18n="btnBack">Back</button>
+          <button type="button" class="btn btn-primary" id="btn-s4-next" data-next="5" data-i18n="btnContinue">Continue</button>
+        </div>
+      </section>
+
+      <!-- Screen 5: Get Your Game Data (Component D) -->
+      <section class="screen-card" data-screen="5" hidden>
+        <div class="eyebrow" data-i18n="s5Eyebrow">Step 5 of 6</div>
+        <h1 data-i18n="s5Title">Get Your Game Data</h1>
+        <p class="lead" data-i18n="s5Lead">Choose hardened verified download from Dukkan servers or point the launcher to your existing local folder.</p>
+
+        <div class="banner banner-info" id="offline-bundle-banner" hidden>
+          <div>
+            <strong data-i18n="offlineDetectedTitle">Offline Game Package Detected</strong>
+            <p id="offline-bundle-meta"></p>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-import-offline-detected" data-i18n="btnImportOffline">Import &amp; Verify Package</button>
+        </div>
+
+        <div class="two-cards">
+          <!-- Card 1: Download from Dukkan -->
+          <article class="mode-card">
+            <h2 data-i18n="cardDownloadTitle">Download from Dukkan</h2>
+            <p class="card-desc" data-i18n="cardDownloadDesc">Chunked parallel download with Ed25519-signed manifest verification, resume journal, automatic mirror failover, and corruption quarantine.</p>
+
+            <label for="manifest-url-input" class="small-label" data-i18n="manifestUrlLabel">Signed Manifest URL</label>
+            <div class="input-row">
+              <input id="manifest-url-input" type="url" dir="ltr">
+              <button type="button" class="btn btn-muted" id="btn-check-manifest" data-i18n="btnVerifyManifest">Load</button>
+            </div>
+            <p class="hint" id="manifest-summary" aria-live="polite"></p>
+
+            <div class="progress-panel">
+              <div class="progress-track"><div class="progress-fill" id="data-progress-bar"></div></div>
+              <div class="progress-meta">
+                <span id="data-progress-label" data-i18n="readyLabel">Ready</span>
+                <span id="data-progress-pct">0%</span>
+              </div>
+            </div>
+
+            <div class="button-wrap">
+              <button type="button" class="btn btn-primary" id="btn-start-full" data-i18n="btnDownloadFull">Start / Resume Download</button>
+              <button type="button" class="btn btn-muted" id="btn-pause-download" disabled data-i18n="btnPause">Pause</button>
+            </div>
+
+            <details class="degradation-tools">
+              <summary data-i18n="recoveryToolsSummary">Recovery &amp; Low-Bandwidth Options</summary>
+              <div class="button-wrap">
+                <button type="button" class="btn btn-muted" id="btn-start-critical" data-i18n="btnDownloadCritical">Critical Files Only</button>
+                <button type="button" class="btn btn-muted" id="btn-repair-data" data-i18n="btnRepairVerify">Verify / Repair Data</button>
+                <button type="button" class="btn btn-muted" id="btn-export-checklist" data-i18n="btnExportChecklist">Save File Checklist</button>
+                <button type="button" class="btn btn-muted" id="btn-import-offline-browse" data-i18n="btnBrowseOffline">Import Offline Package…</button>
+              </div>
+            </details>
+          </article>
+
+          <!-- Card 2: Permanent Fallback - Existing Folder -->
+          <article class="mode-card">
+            <h2 data-i18n="cardExistingTitle">Use My Existing Folder</h2>
+            <p class="card-desc" data-i18n="cardExistingDesc">Already have the game files on this PC? Point Dukkan Whiskey directly to your folder. Works anytime, online or offline.</p>
+
+            <label for="existing-folder-input" class="small-label" data-i18n="existingFolderLabel">Existing Game Folder</label>
+            <div class="input-row">
+              <input id="existing-folder-input" type="text" dir="ltr">
+              <button type="button" class="btn btn-muted" id="btn-browse-existing" data-i18n="btnBrowse">Browse…</button>
+            </div>
+
+            <div class="button-wrap" style="margin-top:auto;">
+              <button type="button" class="btn btn-primary" id="btn-use-existing" data-i18n="btnUseExisting">Use &amp; Verify This Folder</button>
+            </div>
+          </article>
+        </div>
+
+        <div class="status-box" id="data-status" aria-live="polite" hidden>
+          <p id="data-status-text"></p>
+        </div>
+
+        <div class="screen-actions">
+          <button type="button" class="btn btn-muted" data-prev="4" data-i18n="btnBack">Back</button>
+          <button type="button" class="btn btn-primary" id="btn-s5-next" data-next="6" disabled data-i18n="btnContinue">Continue</button>
+        </div>
+      </section>
+
+      <!-- Screen 6: Finish -->
+      <section class="screen-card" data-screen="6" hidden>
+        <div class="eyebrow" data-i18n="s6Eyebrow">Step 6 of 6</div>
+        <h1 data-i18n="s6Title">Setup Complete</h1>
+        <p class="lead" data-i18n="s6Lead">Your language and game data path have been saved to Dukkan Whiskey config.json.</p>
+
+        <dl class="summary-grid">
+          <div>
+            <dt data-i18n="summaryLangLabel">Selected Language</dt>
+            <dd id="finish-lang">—</dd>
+          </div>
+          <div>
+            <dt data-i18n="summaryWhiskeyLabel">Whiskey Folder</dt>
+            <dd id="finish-whiskey-dir" dir="ltr">—</dd>
+          </div>
+          <div>
+            <dt data-i18n="summaryGamePathLabel">Game Data Folder</dt>
+            <dd id="finish-game-dir" dir="ltr">—</dd>
+          </div>
+        </dl>
+
+        <div class="button-wrap">
+          <button type="button" class="btn btn-primary" id="btn-launch-whiskey" data-i18n="btnLaunchWhiskey">Launch Dukkan Whiskey</button>
+          <button type="button" class="btn btn-whatsapp" id="btn-finish-whatsapp" data-i18n="btnContactWhatsApp">WhatsApp Support ↗</button>
+          <button type="button" class="btn btn-muted" id="btn-finish-guide" data-i18n="openSmartScreenGuide">SmartScreen &amp; SHA-256 Guide ↗</button>
+        </div>
+
+        <div class="status-box" id="finish-status" aria-live="polite" hidden>
+          <p id="finish-status-text"></p>
+        </div>
+
+        <div class="screen-actions">
+          <button type="button" class="btn btn-muted" data-prev="5" data-i18n="btnBack">Back</button>
+          <span></span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
