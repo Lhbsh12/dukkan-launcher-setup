@@ -15,7 +15,9 @@ import { runGenerateManifest } from '../manifest/generate-manifest.mjs';
 
 const SETUP_ROOT = resolve('.');
 const WEBSITE_ROOT = resolve('C:/DUKKAN/Website');
-const PORT_ROOT = resolve('C:/DUKKAN/dukkan-port');
+const PORT_ROOT = existsSync(resolve(SETUP_ROOT, '../dukkan-port'))
+  ? resolve(SETUP_ROOT, '../dukkan-port')
+  : resolve('C:/DUKKAN/dukkan-port');
 const KEYS_DIR = resolve('C:/DUKKAN/Private-Data/launcher-keys');
 
 const ADMIN_KEY = 'e2e-supervisor-admin-key-32-chars!!';
