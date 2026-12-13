@@ -1,0 +1,47 @@
+{
+  "publicKeyHex": "e9045d10e019b6d7f1129fe7b6cd0bbe3173ba841dc6c60d2feec1581085372b",
+  "signingPayload": "dukkan-manifest-v2\ndukkan-game-data\n2026.12.1\n1572864\n1.0.0\n8b70342a4e5ecd17801e7688486b85bf2b73edea0bbad02cc9c67e6312560816\n908efaaaafa3ade2cfa4c0599716725f227ac7dab0b88962633b0e90aadc3c0c\n",
+  "manifest": {
+    "schemaVersion": 2,
+    "gameId": "dukkan-game-data",
+    "dataVersion": "2026.12.1",
+    "totalBytes": 1572864,
+    "minClientVersion": "1.0.0",
+    "files": [
+      {
+        "path": "assets/intro.pak",
+        "size": 1048576,
+        "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        "critical": true,
+        "mirrors": [
+          {
+            "url": "https://cdn.dukkangames.com/data/2026.12.1/assets/intro.pak",
+            "priority": 1
+          },
+          {
+            "url": "https://archive.org/download/dukkan-game-data/2026.12.1/assets/intro.pak",
+            "priority": 2
+          }
+        ]
+      },
+      {
+        "path": "extras/soundtrack.ogg",
+        "size": 524288,
+        "sha256": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+        "critical": false,
+        "mirrors": [
+          {
+            "url": "https://cdn.dukkangames.com/data/2026.12.1/extras/soundtrack.ogg",
+            "priority": 1
+          },
+          {
+            "url": "https://archive.org/download/dukkan-game-data/2026.12.1/extras/soundtrack.ogg",
+            "priority": 2
+          }
+        ]
+      }
+    ],
+    "rootsHash": "8b70342a4e5ecd17801e7688486b85bf2b73edea0bbad02cc9c67e6312560816",
+    "signature": "15d8051e24d314a2a73b00f659130332900f457499e4926667720e03a09fd11e67c49ebafbc7775d6b25daf5b231216e15f48cf07d04565b2ba2238f91081a04"
+  }
+}

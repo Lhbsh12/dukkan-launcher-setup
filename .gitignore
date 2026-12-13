@@ -1,0 +1,17 @@
+node_modules/
+target/
+dist/
+src-tauri/target/
+*.key
+*.pem
+*.pfx
+*.p12
+*.zip
+*.exe
+*.msi
+*.sqlite
+*.db
+.env*
+!.env.example
+.tmp-*
+.runtime/
