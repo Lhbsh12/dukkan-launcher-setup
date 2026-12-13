@@ -124,6 +124,57 @@ pub fn evaluate_disk_gate(
     total_manifest_bytes: u64,
     already_on_disk_bytes: u64,
 ) -> (bool, CheckItem) {
+    if total_manifest_bytes == 0 {
+        let avail_gb = format_gb(available_bytes);
+        if available_bytes == 0 {
+            return (
+                false,
+                CheckItem {
+                    id: "disk_space".to_owned(),
+                    level: "red".to_owned(),
+                    title_en: "Could not confirm free space on this drive".to_owned(),
+                    title_ar: "تعذر التأكد من المساحة الفارغة على هذا القرص".to_owned(),
+                    detail_en: "Click 'Change Drive / Folder' above and pick a valid NTFS drive (like C: or D:) with plenty of free space.".to_owned(),
+                    detail_ar: "اضغط «تغيير القرص / المجلد» بالأعلى واختر قرص NTFS صالح (مثل C أو D) فيه مساحة فارغة كافية.".to_owned(),
+                    action_url: None,
+                    action_label_en: None,
+                    action_label_ar: None,
+                },
+            );
+        }
+        const TEN_GB: u64 = 10 * 1024 * 1024 * 1024;
+        if available_bytes < TEN_GB {
+            return (
+                true,
+                CheckItem {
+                    id: "disk_space".to_owned(),
+                    level: "yellow".to_owned(),
+                    title_en: format!("Low Free Space: {avail_gb:.1} GB available"),
+                    title_ar: format!("المساحة المتوفرة قليلة: {avail_gb:.1} غيغابايت"),
+                    detail_en: "This drive is very low on space. If you plan to download the game here, click 'Change Drive' to pick a bigger drive.".to_owned(),
+                    detail_ar: "المساحة على هذا القرص قليلة جداً. إذا كنت ستحمّل اللعبة هنا، اضغط «تغيير القرص» واختر قرصاً بمساحة أكبر.".to_owned(),
+                    action_url: None,
+                    action_label_en: None,
+                    action_label_ar: None,
+                },
+            );
+        }
+        return (
+            true,
+            CheckItem {
+                id: "disk_space".to_owned(),
+                level: "green".to_owned(),
+                title_en: format!("Free Space: {avail_gb:.1} GB available"),
+                title_ar: format!("المساحة المتوفرة: {avail_gb:.1} غيغابايت"),
+                detail_en: "Exact game download size will be verified automatically in Step 5.".to_owned(),
+                detail_ar: "سيتم التحقق من حجم اللعبة الدقيق تلقائياً في الخطوة 5.".to_owned(),
+                action_url: None,
+                action_label_en: None,
+                action_label_ar: None,
+            },
+        );
+    }
+
     let required_total = required_space_with_headroom(total_manifest_bytes);
     let remaining_needed = required_total.saturating_sub(already_on_disk_bytes);
     if available_bytes >= remaining_needed {
@@ -136,16 +187,8 @@ pub fn evaluate_disk_gate(
                 level: "green".to_owned(),
                 title_en: format!("Free Space: {avail_gb:.1} GB available"),
                 title_ar: format!("المساحة المتوفرة: {avail_gb:.1} غيغابايت"),
-                detail_en: if remaining_needed > 0 {
-                    format!("Enough room for the game ({need_gb:.1} GB needed).")
-                } else {
-                    "Plenty of free space on this drive.".to_owned()
-                },
-                detail_ar: if remaining_needed > 0 {
-                    format!("المساحة كافية لتثبيت اللعبة (المطلوب {need_gb:.1} غيغابايت).")
-                } else {
-                    "المساحة المتوفرة على هذا القرص مناسبة.".to_owned()
-                },
+                detail_en: format!("Enough room for the game ({need_gb:.1} GB needed)."),
+                detail_ar: format!("المساحة كافية لتثبيت اللعبة (المطلوب {need_gb:.1} غيغابايت)."),
                 action_url: None,
                 action_label_en: None,
                 action_label_ar: None,
@@ -713,6 +756,15 @@ mod tests {
         let (ok_resume, item_ok) = evaluate_disk_gate(1050, 1000, 200);
         assert!(ok_resume);
         assert_eq!(item_ok.level, "green");
+
+        // When manifest size is unknown (0), 0 available bytes must NOT claim "Plenty of free space"
+        let (zero_ok, zero_item) = evaluate_disk_gate(0, 0, 0);
+        assert!(!zero_ok);
+        assert_eq!(zero_item.level, "red");
+
+        let (low_ok, low_item) = evaluate_disk_gate(2 * 1024 * 1024 * 1024, 0, 0);
+        assert!(low_ok);
+        assert_eq!(low_item.level, "yellow");
     }
 
     #[tokio::test]

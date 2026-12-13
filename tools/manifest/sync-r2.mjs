@@ -31,7 +31,27 @@ export function buildR2SyncPlan({ dir, manifest, dataVersion, remoteRoot = 'r2:d
   const cleanRemote = String(remoteRoot || 'r2:dukkan-data/data').replace(/\/+$/, '');
   const versionDest = `${cleanRemote}/${version}`;
   const commands = [
-    ['rclone', ['copy', resolve(dir), versionDest, '--checksum', '--transfers', '8']]
+    [
+      'rclone',
+      [
+        'copy',
+        resolve(dir),
+        versionDest,
+        '--checksum',
+        '--transfers',
+        '8',
+        '--exclude',
+        '*.part',
+        '--exclude',
+        'download-state.json',
+        '--exclude',
+        'data-manifest.json',
+        '--exclude',
+        'data-manifest.json.sig',
+        '--exclude',
+        '.quarantine/**'
+      ]
+    ]
   ];
   if (manifest) {
     const manifestPath = resolve(manifest);

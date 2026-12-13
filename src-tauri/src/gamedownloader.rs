@@ -450,13 +450,23 @@ pub fn parse_and_verify_manifest(raw_json: &str, public_key: &[u8; 32]) -> Resul
     Ok(manifest)
 }
 
+const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+
 pub async fn fetch_verified_manifest_with_timeout(
     client: &Client,
     manifest_url: &str,
     public_key: &[u8; 32],
     timeout: Duration,
 ) -> Result<GameManifestV2> {
-    let body = client
+    let parsed = reqwest::Url::parse(manifest_url)
+        .with_context(|| format!("Invalid manifest URL: {manifest_url}"))?;
+    let is_local = parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"));
+    ensure!(
+        parsed.scheme() == "https" || is_local,
+        "Manifest URL must use HTTPS: {manifest_url}"
+    );
+    let resp = client
         .get(manifest_url)
         .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
         .timeout(timeout)
@@ -464,9 +474,27 @@ pub async fn fetch_verified_manifest_with_timeout(
         .await
         .with_context(|| format!("Fetching manifest from {manifest_url}"))?
         .error_for_status()
-        .context("Manifest endpoint returned HTTP error")?
-        .text()
-        .await?;
+        .context("Manifest endpoint returned HTTP error")?;
+    if let Some(len) = resp.content_length() {
+        ensure!(
+            len <= MAX_MANIFEST_BYTES as u64,
+            "Manifest response exceeds size limit ({len} bytes)"
+        );
+    }
+    let mut raw = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = tokio::time::timeout(timeout, stream.next())
+        .await
+        .map_err(|_| anyhow!("Timed out reading manifest from {manifest_url}"))?
+    {
+        let chunk = chunk_res.context("Reading manifest response chunk")?;
+        ensure!(
+            raw.len().saturating_add(chunk.len()) <= MAX_MANIFEST_BYTES,
+            "Manifest response exceeded size limit"
+        );
+        raw.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(raw).context("Manifest response is not valid UTF-8")?;
     parse_and_verify_manifest(&body, public_key)
 }
 
@@ -1348,12 +1376,27 @@ where
             }
         }
     }
-    let _probes = probe_mirrors(client, &probe_urls).await;
+    let probes = probe_mirrors(client, &probe_urls).await;
 
     let mut pool = HostHealthPool::new(cfg.breaker_threshold, cfg.breaker_cooldown);
     let mut bytes_transferred = 0u64;
     let mut mirror_switches = 0u32;
     let mut retry_count = 0u32;
+
+    // Seed HostHealthPool from preflight probes: if at least one mirror is reachable, cool down
+    // unreachable mirrors right away so downloads skip dead primaries without wasting retries.
+    if probes.iter().any(|p| p.reachable) {
+        for p in &probes {
+            let hk = HostHealthPool::host_key(&p.probe_url);
+            if p.reachable {
+                pool.record_success(&hk);
+            } else {
+                for _ in 0..cfg.breaker_threshold {
+                    pool.record_failure(&hk);
+                }
+            }
+        }
+    }
     let mut last_host_used = selected_files
         .first()
         .and_then(|f| f.mirrors.first())
@@ -1567,11 +1610,21 @@ where
     let mut last_host = "local-verify".to_owned();
 
     let total_files = manifest.files.len();
+    let mut scanned_bytes = 0u64;
     for (idx, mf) in manifest.files.iter().enumerate() {
         if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
             missing_unrepaired += total_files.saturating_sub(idx);
             break;
         }
+        on_progress(DownloadProgressEvent {
+            current_file: mf.path.clone(),
+            files_done: idx,
+            files_total: total_files,
+            bytes_done: scanned_bytes,
+            total_bytes: manifest.total_bytes,
+            active_host: sanitize_host_label(&last_host),
+            stage: "verifying".to_owned(),
+        });
         let was_deferred = journal
             .files
             .get(&mf.path)
@@ -1589,7 +1642,7 @@ where
                     entry.status = FileJournalStatus::Verified;
                     entry.bytes_committed = mf.size;
                 }
-            } else {
+            } else if refetch_missing {
                 let q = quarantine_file(target_dir, &dest, &mf.path)?;
                 quarantined_files.push(q.to_string_lossy().into_owned());
                 was_corrupt = true;
@@ -1600,6 +1653,10 @@ where
                     entry.chunk_progress.clear();
                     entry.bytes_committed = 0;
                 }
+            } else {
+                // Read-only verify must never move or mutate files in a user-selected folder!
+                was_corrupt = true;
+                needs_fetch = true;
             }
         } else {
             needs_fetch = true;
@@ -1644,7 +1701,18 @@ where
                 missing_unrepaired += 1;
             }
         }
+        scanned_bytes = scanned_bytes.saturating_add(mf.size);
     }
+
+    on_progress(DownloadProgressEvent {
+        current_file: String::new(),
+        files_done: total_files,
+        files_total: total_files,
+        bytes_done: scanned_bytes.min(manifest.total_bytes),
+        total_bytes: manifest.total_bytes,
+        active_host: sanitize_host_label(&last_host),
+        stage: "done".to_owned(),
+    });
 
     save_journal(target_dir, &mut journal)?;
     let ok = missing_unrepaired == 0;
@@ -1765,6 +1833,20 @@ pub fn import_offline_bundle(
     public_key: &[u8; 32],
     cfg: &DownloaderConfig,
 ) -> Result<VerifyRepairReport> {
+    import_offline_bundle_with_progress(bundle_dir, target_dir, public_key, cfg, None, |_| {})
+}
+
+pub fn import_offline_bundle_with_progress<F>(
+    bundle_dir: &Path,
+    target_dir: &Path,
+    public_key: &[u8; 32],
+    cfg: &DownloaderConfig,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    mut on_progress: F,
+) -> Result<VerifyRepairReport>
+where
+    F: FnMut(DownloadProgressEvent),
+{
     let manifest_path = bundle_dir.join("data-manifest.json");
     let raw = fs::read_to_string(&manifest_path)
         .with_context(|| format!("Reading offline manifest {}", manifest_path.display()))?;
@@ -1780,7 +1862,11 @@ pub fn import_offline_bundle(
         validate_target_filesystem(&fs_name).detail_en
     );
     let avail = cfg.space_provider.available_bytes(target_dir).unwrap_or(0);
-    let req = manifest.total_bytes.saturating_add(manifest.total_bytes.div_ceil(10));
+    let already = estimate_committed_bytes(&manifest, target_dir);
+    let req = manifest
+        .total_bytes
+        .saturating_add(manifest.total_bytes.div_ceil(10))
+        .saturating_sub(already);
     ensure!(
         avail >= req,
         "Insufficient disk space to import offline bundle"
@@ -1792,12 +1878,28 @@ pub fn import_offline_bundle(
     let mut missing_unrepaired = 0usize;
     let mut quarantined_files = Vec::new();
     let mut bytes_transferred = 0u64;
+    let mut processed_bytes = 0u64;
+    let total_files = manifest.files.len();
 
-    for mf in &manifest.files {
+    for (idx, mf) in manifest.files.iter().enumerate() {
+        if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+            missing_unrepaired += total_files.saturating_sub(idx);
+            break;
+        }
+        on_progress(DownloadProgressEvent {
+            current_file: mf.path.clone(),
+            files_done: idx,
+            files_total: total_files,
+            bytes_done: processed_bytes,
+            total_bytes: manifest.total_bytes,
+            active_host: "offline-bundle".to_owned(),
+            stage: "importing".to_owned(),
+        });
         let src = safe_join(bundle_dir, &mf.path)?;
         let dst = safe_join(target_dir, &mf.path)?;
         if !src.is_file() {
             missing_unrepaired += 1;
+            processed_bytes = processed_bytes.saturating_add(mf.size);
             continue;
         }
         let meta = fs::metadata(&src)?;
@@ -1811,6 +1913,7 @@ pub fn import_offline_bundle(
                 quarantined_files.push(qdst.to_string_lossy().into_owned());
             }
             missing_unrepaired += 1;
+            processed_bytes = processed_bytes.saturating_add(mf.size);
             continue;
         }
         if let Some(parent) = dst.parent() {
@@ -1827,11 +1930,22 @@ pub fn import_offline_bundle(
         fs::rename(&tmp_dst, &dst)?;
         verified_ok += 1;
         bytes_transferred = bytes_transferred.saturating_add(mf.size);
+        processed_bytes = processed_bytes.saturating_add(mf.size);
         if let Some(entry) = journal.files.get_mut(&mf.path) {
             entry.status = FileJournalStatus::Verified;
             entry.bytes_committed = mf.size;
         }
     }
+
+    on_progress(DownloadProgressEvent {
+        current_file: String::new(),
+        files_done: total_files,
+        files_total: total_files,
+        bytes_done: processed_bytes.min(manifest.total_bytes),
+        total_bytes: manifest.total_bytes,
+        active_host: "offline-bundle".to_owned(),
+        stage: "done".to_owned(),
+    });
 
     save_journal(target_dir, &mut journal)?;
     let ok = missing_unrepaired == 0;

@@ -30,12 +30,14 @@ export function buildArchiveUploadPlan({ dir, identifier, dataVersion }) {
     throw new Error(`Invalid Internet Archive identifier: ${JSON.stringify(identifier)}`);
   }
   const absRoot = resolve(dir);
+  const ignored = new Set(['data-manifest.json', 'data-manifest.json.sig', '.quarantine', 'download-state.json']);
   const files = [];
   function walk(cur) {
     for (const entry of readdirSync(cur, { withFileTypes: true })) {
+      if (ignored.has(entry.name) || entry.name.endsWith('.part')) continue;
       const full = resolve(cur, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.isFile() && !entry.name.endsWith('.part')) {
+      else if (entry.isFile()) {
         const rel = relative(absRoot, full).split(sep).join('/');
         validateRelativePath(rel);
         const remoteName = `${version}/${rel}`;

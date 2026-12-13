@@ -71,6 +71,8 @@
   "existingFolderLabel": "Game Folder Location",
   "btnUseExisting": "Use This Folder",
   "downloadingStage": "Downloading… ({done} GB / {total} GB)",
+  "verifyingStage": "Checking game files… ({done} GB / {total} GB)",
+  "importingStage": "Importing offline package… ({done} GB / {total} GB)",
   "downloadDone": "All game files are ready!",
   "s6Eyebrow": "Step 6 of 6",
   "s6Title": "All Done — You're Ready to Play!",
@@ -88,5 +90,8 @@
   "badgeWarn": "Note",
   "badgeFail": "Fix Needed",
   "langName": "English (LTR)",
-  "pasteFailed": "Clipboard couldn't be read — click the box and press Ctrl+V to paste."
+  "pasteEmpty": "Your clipboard is empty — copy your code from WhatsApp first, then click Paste Code.",
+  "pasteFailed": "Clipboard couldn't be read — click the box and press Ctrl+V to paste.",
+  "launchingPort": "Opening Dukkan Port…",
+  "portLaunchedOk": "Dukkan Port opened! You can safely close this setup window now."
 }

@@ -355,9 +355,44 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
         if enclosed == Path::new("config.json") && out_path.exists() {
             continue;
         }
-        let mut out_file = File::create(&out_path)?;
-        std::io::copy(&mut entry, &mut out_file)?;
+        let parent_dir = out_path.parent().unwrap_or(dest_dir);
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".tmp-extract-")
+            .tempfile_in(parent_dir)
+            .with_context(|| format!("Creating temp extract file for {}", out_path.display()))?;
+        std::io::copy(&mut entry, &mut tmp)?;
+        tmp.flush()?;
+        match tmp.persist(&out_path) {
+            Ok(_) => {}
+            Err(persist_err) => {
+                // On Windows, a running .exe cannot be overwritten directly, but it CAN be renamed to .old!
+                let mut old_os = out_path.as_os_str().to_os_string();
+                old_os.push(".old");
+                let backup = PathBuf::from(old_os);
+                let _ = fs::remove_file(&backup);
+                let replaced = if out_path.exists() && fs::rename(&out_path, &backup).is_ok() {
+                    persist_err.file.persist(&out_path).is_ok()
+                } else {
+                    false
+                };
+                if !replaced {
+                    bail!(
+                        "Could not update {} because it is currently open. Close Dukkan Port first and try again.",
+                        enclosed.display()
+                    );
+                }
+            }
+        }
         extracted.push(out_path);
+    }
+    // Best-effort cleanup of any stale .old backup binaries from a prior update
+    if let Ok(entries) = fs::read_dir(dest_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("old")) {
+                let _ = fs::remove_file(p);
+            }
+        }
     }
     Ok(extracted)
 }
@@ -390,56 +425,47 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let user_profile = env::var("USERPROFILE").unwrap_or_default();
-    let app_data = env::var("APPDATA").unwrap_or_default();
-    let mut shortcut_paths = Vec::new();
-    if !user_profile.is_empty() {
-        shortcut_paths.push(
-            PathBuf::from(user_profile)
-                .join("Desktop")
-                .join("Dukkan Port.lnk"),
-        );
-    }
-    if !app_data.is_empty() {
-        shortcut_paths.push(
-            PathBuf::from(app_data)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("Dukkan Games")
-                .join("Dukkan Port.lnk"),
-        );
-    }
-
     let target_str = launcher_exe.to_string_lossy().into_owned();
     let work_dir = launcher_exe
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut created = Vec::new();
 
-    for lnk in shortcut_paths {
-        if let Some(parent) = lnk.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let status = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "$w = New-Object -ComObject WScript.Shell; $s = $w.CreateShortcut($env:DKN_LNK_PATH); $s.TargetPath = $env:DKN_TARGET; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.IconLocation = ($env:DKN_TARGET + ',0'); $s.Save()",
-            ])
-            .env("DKN_LNK_PATH", &lnk)
-            .env("DKN_TARGET", &target_str)
-            .env("DKN_WORKDIR", &work_dir)
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .context("Creating Windows shortcut")?;
-        if status.success() && lnk.exists() {
-            created.push(lnk.to_string_lossy().into_owned());
+    // Use Windows Shell SpecialFolders so OneDrive-redirected Desktops (default on Windows 11)
+    // and localized Start Menu folders receive the visible Dukkan Port icon!
+    let ps_script = concat!(
+        "$ErrorActionPreference='Stop';",
+        "$w = New-Object -ComObject WScript.Shell;",
+        "$desk = $w.SpecialFolders('Desktop');",
+        "$progs = $w.SpecialFolders('Programs');",
+        "$paths = @();",
+        "if ($desk) { $paths += (Join-Path $desk 'Dukkan Port.lnk'); $oldD = Join-Path $desk 'Dukkan Whiskey.lnk'; if (Test-Path -LiteralPath $oldD) { Remove-Item -LiteralPath $oldD -Force -ErrorAction SilentlyContinue } };",
+        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'Dukkan Port.lnk'); $oldS = Join-Path $dir 'Dukkan Whiskey.lnk'; if (Test-Path -LiteralPath $oldS) { Remove-Item -LiteralPath $oldS -Force -ErrorAction SilentlyContinue } };",
+        "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'Dukkan Port'; $s.IconLocation = ($env:DKN_TARGET + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
+    );
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            ps_script,
+        ])
+        .env("DKN_TARGET", &target_str)
+        .env("DKN_WORKDIR", &work_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("Creating Windows shortcuts")?;
+
+    let mut created = Vec::new();
+    if output.status.success() {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                created.push(trimmed.to_owned());
+            }
         }
     }
     Ok(created)
@@ -448,6 +474,59 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
 #[cfg(not(windows))]
 pub fn create_windows_shortcuts(_launcher_exe: &Path) -> Result<Vec<String>> {
     Ok(Vec::new())
+}
+
+pub fn extract_tag_from_github_redirect(repo: &str, final_url: &str) -> Option<String> {
+    let prefix = format!("https://github.com/{repo}/releases/tag/");
+    let lower_url = final_url.to_ascii_lowercase();
+    let lower_prefix = prefix.to_ascii_lowercase();
+    if !lower_url.starts_with(&lower_prefix) {
+        return None;
+    }
+    let rest = &final_url[prefix.len()..];
+    let tag = rest.split(['/', '?', '#']).next()?.trim();
+    if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) {
+        Some(tag.to_owned())
+    } else {
+        None
+    }
+}
+
+async fn resolve_release_via_github_redirect(client: &Client, repo: &str) -> Result<GitHubReleaseApi> {
+    let latest_url = format!("https://github.com/{repo}/releases/latest");
+    let resp = client
+        .get(&latest_url)
+        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .with_context(|| format!("Resolving latest release redirect from {latest_url}"))?
+        .error_for_status()
+        .context("GitHub release page returned error")?;
+    let final_url = resp.url().as_str().to_owned();
+    let tag_name = extract_tag_from_github_redirect(repo, &final_url)
+        .ok_or_else(|| anyhow!("Could not parse release tag from {final_url}"))?;
+    let dl_base = format!("https://github.com/{repo}/releases/download/{tag_name}");
+    Ok(GitHubReleaseApi {
+        tag_name,
+        assets: vec![
+            GitHubAssetApi {
+                name: PORT_ASSET_NAME.to_owned(),
+                browser_download_url: format!("{dl_base}/{PORT_ASSET_NAME}"),
+                size: 0,
+            },
+            GitHubAssetApi {
+                name: CHECKSUMS_NAME.to_owned(),
+                browser_download_url: format!("{dl_base}/{CHECKSUMS_NAME}"),
+                size: 0,
+            },
+            GitHubAssetApi {
+                name: CHECKSUMS_SIG_NAME.to_owned(),
+                browser_download_url: format!("{dl_base}/{CHECKSUMS_SIG_NAME}"),
+                size: 0,
+            },
+        ],
+    })
 }
 
 pub async fn install_verified_port<F>(
@@ -485,19 +564,33 @@ where
         total_bytes: 0,
     });
 
-    let release: GitHubReleaseApi = client
-        .get(&url)
-        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
-        .header("Accept", "application/vnd.github+json")
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .with_context(|| format!("Fetching release metadata from {url}"))?
-        .error_for_status()
-        .context("GitHub release API returned error")?
-        .json()
-        .await
-        .context("Parsing GitHub release JSON")?;
+    let api_result: Result<GitHubReleaseApi> = async {
+        client
+            .get(&url)
+            .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+            .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .with_context(|| format!("Fetching release metadata from {url}"))?
+            .error_for_status()
+            .context("GitHub release API returned error")?
+            .json()
+            .await
+            .context("Parsing GitHub release JSON")
+    }
+    .await;
+
+    let release = match api_result {
+        Ok(rel) => rel,
+        Err(api_err) if !allow_local_http && github_api_base.eq_ignore_ascii_case("https://api.github.com") => {
+            // Bypass unauthenticated 60 req/hr GitHub API rate limits (common on ISP CGNAT) via pinned tag redirect.
+            resolve_release_via_github_redirect(client, clean_repo)
+                .await
+                .map_err(|_| api_err)?
+        }
+        Err(api_err) => return Err(api_err),
+    };
 
     let zip_asset = release
         .assets
@@ -675,5 +768,24 @@ mod tests {
         let res = safe_extract_zip(&zip_path, &dest);
         assert!(res.is_err());
         assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn github_redirect_tag_parser_binds_exact_repository() {
+        assert_eq!(
+            extract_tag_from_github_redirect(
+                "Lhbsh12/dukkan-port",
+                "https://github.com/Lhbsh12/dukkan-port/releases/tag/v0.1.1-dukkan.4"
+            )
+            .as_deref(),
+            Some("v0.1.1-dukkan.4")
+        );
+        assert_eq!(
+            extract_tag_from_github_redirect(
+                "Lhbsh12/dukkan-port",
+                "https://github.com/evil/repo/releases/tag/v9.9.9"
+            ),
+            None
+        );
     }
 }

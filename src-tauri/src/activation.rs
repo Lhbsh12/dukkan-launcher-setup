@@ -125,32 +125,25 @@ pub fn normalize_activation_code(raw: &str) -> Option<(String, String)> {
         .map(|c| c.to_ascii_uppercase())
         .collect();
 
-    // Support direct entry as well as pasting a larger WhatsApp message containing DKN-XXXX-XXXX-XXXX.
-    let candidate = if cleaned.len() == 15 && cleaned.starts_with("DKN") {
-        cleaned.as_str()
-    } else if let Some(idx) = cleaned.find("DKN") {
-        let slice = &cleaned[idx..];
-        if slice.len() >= 15 {
-            &slice[..15]
-        } else {
-            return None;
+    // Scan every "DKN" occurrence safely by Unicode char (never raw byte slicing, avoiding UTF-8 panics
+    // on Arabic WhatsApp text) so earlier "DKN" mentions in a message never shadow the real code.
+    for (idx, _) in cleaned.match_indices("DKN") {
+        let chars: Vec<char> = cleaned[idx..].chars().take(15).collect();
+        if chars.len() < 15 {
+            continue;
         }
-    } else {
-        return None;
-    };
-
-    let body = &candidate[3..];
-    if !body.chars().all(|c| CODE_ALPHABET.contains(c)) {
-        return None;
+        let body = &chars[3..15];
+        if !body.iter().all(|c| c.is_ascii() && CODE_ALPHABET.contains(*c)) {
+            continue;
+        }
+        let b1: String = body[0..4].iter().collect();
+        let b2: String = body[4..8].iter().collect();
+        let b3: String = body[8..12].iter().collect();
+        let formatted = format!("DKN-{b1}-{b2}-{b3}");
+        let prefix = format!("DKN-{b1}");
+        return Some((formatted, prefix));
     }
-    let formatted = format!(
-        "DKN-{}-{}-{}",
-        &body[0..4],
-        &body[4..8],
-        &body[8..12]
-    );
-    let prefix = formatted[..8].to_owned();
-    Some((formatted, prefix))
+    None
 }
 
 pub fn default_activation_cache_path() -> PathBuf {
@@ -455,6 +448,13 @@ mod tests {
         assert_eq!(normalize_activation_code("DKN-O1IL-2345-ABCD"), None);
         assert!(contains_ambiguous_chars("DKN-0O1I-2345-ABCD"));
         assert_eq!(normalize_activation_code("DKN-SHORT"), None);
+        // Must NEVER panic on UTF-8 multi-byte Arabic characters crossing byte offset 15
+        assert_eq!(normalize_activation_code("DKN-ABCDE مرحبا بكم"), None);
+        // Must skip earlier "DKN" mentions in WhatsApp message and find the real code
+        assert_eq!(
+            normalize_activation_code("Dukkan (DKN) order: DKN-ABCD-2345-EFGH enjoy!"),
+            Some(("DKN-ABCD-2345-EFGH".to_owned(), "DKN-ABCD".to_owned()))
+        );
     }
 
     #[test]

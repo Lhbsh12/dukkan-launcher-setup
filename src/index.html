@@ -13,7 +13,7 @@
         <img src="assets/logo.png" alt="Dukkan Games" width="40" height="44">
         <div>
           <strong data-i18n="appTitle">Dukkan Port Setup</strong>
-          <span class="version-pill" id="setup-version-badge">v1.1.0</span>
+          <span class="version-pill" id="setup-version-badge">v1.1.1</span>
         </div>
       </div>
 
@@ -79,7 +79,7 @@
         <form id="activation-form" class="field-stack" novalidate>
           <label for="activation-code-input" data-i18n="codeLabel">Activation Code</label>
           <div class="input-row">
-            <input id="activation-code-input" type="text" autocomplete="off" spellcheck="false" maxlength="24" placeholder="DKN-XXXX-XXXX-XXXX" dir="ltr" aria-invalid="false">
+            <input id="activation-code-input" type="text" autocomplete="off" spellcheck="false" maxlength="24" placeholder="DKN-XXXX-XXXX-XXXX" dir="ltr" aria-invalid="false" aria-describedby="activation-code-hint">
             <button type="button" class="btn btn-muted" id="btn-paste-code" data-i18n="btnPasteCode">Paste Code</button>
             <button type="submit" class="btn btn-primary" id="btn-activate" data-i18n="btnActivate">Activate</button>
           </div>
@@ -149,7 +149,7 @@
         </label>
 
         <div class="progress-panel">
-          <progress id="port-progress-bar" class="native-progress" max="100" value="0" aria-label="Dukkan Port installation progress"></progress>
+          <progress id="port-progress-bar" class="native-progress" max="100" value="0" aria-labelledby="port-progress-stage"></progress>
           <div class="progress-meta">
             <span id="port-progress-stage" data-i18n="readyLabel">Ready</span>
             <span id="port-progress-pct">0%</span>
@@ -203,7 +203,7 @@
             <p class="card-desc" data-i18n="cardDownloadDesc">Click Start and wait. If your internet disconnects or your PC restarts, it safely continues right where it stopped.</p>
 
             <div class="progress-panel">
-              <progress id="data-progress-bar" class="native-progress" max="100" value="0" aria-label="Game files download progress"></progress>
+              <progress id="data-progress-bar" class="native-progress" max="100" value="0" aria-labelledby="data-progress-label"></progress>
               <div class="progress-meta">
                 <span id="data-progress-label" data-i18n="readyLabel">Ready</span>
                 <span id="data-progress-pct">0%</span>

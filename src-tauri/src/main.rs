@@ -12,8 +12,8 @@ use dukkan_setup::{
     gamedownloader::{
         DownloadMode, DownloadOutcome, DownloaderConfig, MANIFEST_PUBLIC_KEY, VerifyRepairReport,
         download_game_data, estimate_committed_bytes, export_file_checklist,
-        fetch_verified_manifest, fetch_verified_manifest_with_timeout, import_offline_bundle,
-        verify_and_repair,
+        fetch_verified_manifest, fetch_verified_manifest_with_timeout,
+        import_offline_bundle_with_progress, verify_and_repair,
     },
     installer::{
         DEFAULT_PORT_REPO, PORT_RELEASE_PUBLIC_KEY, PortInstallResult, SETUP_VERSION,
@@ -30,6 +30,11 @@ use tauri::{AppHandle, Emitter, State};
 #[tauri::command]
 fn get_initial_state() -> InitialWizardState {
     build_initial_wizard_state()
+}
+
+#[tauri::command]
+fn read_clipboard_text() -> Option<String> {
+    dukkan_setup::read_windows_clipboard_text()
 }
 
 #[tauri::command]
@@ -260,18 +265,20 @@ async fn verify_or_repair_data(
 
 #[tauri::command]
 async fn verify_existing_folder(
+    app: AppHandle,
     state: State<'_, DownloaderRuntimeState>,
     target_dir: String,
     manifest_url: Option<String>,
 ) -> Result<ExistingFolderResult, String> {
+    state.cancel_flag.store(false, Ordering::SeqCst);
     let path = PathBuf::from(target_dir.trim());
     if !path.is_dir() {
         return Ok(ExistingFolderResult {
             ok: false,
             path: target_dir,
             verified: None,
-            message_en: "That folder does not exist. Click 'Choose Folder' and pick the folder with your game files.".to_owned(),
-            message_ar: "المجلد غير موجود. اضغط «اختيار المجلد» وحدد المجلد الذي يحتوي على ملفات اللعبة.".to_owned(),
+            message_en: "That folder does not exist. Click 'Browse' and pick the folder with your game files.".to_owned(),
+            message_ar: "المجلد غير موجود. اضغط «اختيار» وحدد المجلد الذي يحتوي على ملفات اللعبة.".to_owned(),
         });
     }
     let has_any_entry = std::fs::read_dir(&path)
@@ -304,11 +311,11 @@ async fn verify_existing_folder(
         }
     }
 
-    let _ = save_port_config(&default_port_config_path(), None, Some(target_dir.trim()));
     if let Some(url) = manifest_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(manifest) =
             fetch_verified_manifest_with_timeout(&state.client, url, MANIFEST_PUBLIC_KEY, Duration::from_secs(4)).await
         {
+            let app_clone = app.clone();
             if let Ok(rep) = verify_and_repair(
                 &state.client,
                 &manifest,
@@ -316,22 +323,42 @@ async fn verify_existing_folder(
                 &path,
                 &DownloaderConfig::default(),
                 false,
-                None,
-                |_| {},
+                Some(&state.cancel_flag),
+                move |evt| {
+                    let _ = app_clone.emit("game-download-progress", evt);
+                },
             )
             .await
             {
+                if rep.ok {
+                    let _ = save_port_config(&default_port_config_path(), None, Some(target_dir.trim()));
+                    return Ok(ExistingFolderResult {
+                        ok: true,
+                        path: target_dir,
+                        message_en: rep.message_en.clone(),
+                        message_ar: rep.message_ar.clone(),
+                        verified: Some(rep),
+                    });
+                }
                 return Ok(ExistingFolderResult {
-                    ok: true,
+                    ok: false,
                     path: target_dir,
-                    message_en: rep.message_en.clone(),
-                    message_ar: rep.message_ar.clone(),
+                    message_en: format!(
+                        "This folder is missing {} expected game file(s) ({} matched). Pick the exact game folder, or use 'Verify / Repair Files' to download what's missing.",
+                        rep.missing_unrepaired, rep.verified_ok
+                    ),
+                    message_ar: format!(
+                        "هذا المجلد ينقصه {} ملفات من اللعبة ({} مطابقة). اختر مجلد اللعبة الصحيح، أو استخدم «فحص وإصلاح الملفات» لتحميل الملفات الناقصة.",
+                        rep.missing_unrepaired, rep.verified_ok
+                    ),
                     verified: Some(rep),
                 });
             }
         }
     }
 
+    // Offline fallback when manifest server is unreachable: save non-empty NTFS folder cleanly.
+    let _ = save_port_config(&default_port_config_path(), None, Some(target_dir.trim()));
     Ok(ExistingFolderResult {
         ok: true,
         path: target_dir,
@@ -356,16 +383,37 @@ async fn export_checklist(
 }
 
 #[tauri::command]
-fn import_offline_package(bundle_dir: String, target_dir: String) -> Result<VerifyRepairReport, String> {
-    let rep = import_offline_bundle(
-        &PathBuf::from(bundle_dir.trim()),
-        &PathBuf::from(target_dir.trim()),
-        MANIFEST_PUBLIC_KEY,
-        &DownloaderConfig::default(),
-    )
+async fn import_offline_package(
+    app: AppHandle,
+    state: State<'_, DownloaderRuntimeState>,
+    bundle_dir: String,
+    target_dir: String,
+) -> Result<VerifyRepairReport, String> {
+    state.cancel_flag.store(false, Ordering::SeqCst);
+    let cancel = std::sync::Arc::clone(&state.cancel_flag);
+    let bdir = PathBuf::from(bundle_dir.trim());
+    let tdir = PathBuf::from(target_dir.trim());
+    let target_trim = target_dir.trim().to_owned();
+    let app_clone = app.clone();
+
+    let rep = tokio::task::spawn_blocking(move || {
+        import_offline_bundle_with_progress(
+            &bdir,
+            &tdir,
+            MANIFEST_PUBLIC_KEY,
+            &DownloaderConfig::default(),
+            Some(&cancel),
+            move |evt| {
+                let _ = app_clone.emit("game-download-progress", evt);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Offline import worker failed: {e}"))?
     .map_err(|e| e.to_string())?;
+
     if rep.ok {
-        let _ = save_port_config(&default_port_config_path(), None, Some(target_dir.trim()));
+        let _ = save_port_config(&default_port_config_path(), None, Some(&target_trim));
     }
     Ok(rep)
 }
@@ -439,6 +487,7 @@ fn main() {
         .manage(DownloaderRuntimeState::default())
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
+            read_clipboard_text,
             activate_code,
             fetch_manifest_info,
             run_preflight,

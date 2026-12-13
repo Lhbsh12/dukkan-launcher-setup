@@ -33,11 +33,60 @@ pub struct DownloaderRuntimeState {
 
 impl Default for DownloaderRuntimeState {
     fn default() -> Self {
+        let client = Client::builder()
+            .user_agent(format!("DukkanSetup/{SETUP_VERSION}"))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
             cancel_flag: Arc::new(AtomicBool::new(false)),
-            client: Client::new(),
+            client,
         }
     }
+}
+
+/// Reads plain UTF-16 text directly from the Windows clipboard without WebView2 permission popups.
+#[cfg(windows)]
+pub fn read_windows_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let result = (|| -> Option<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let max_bytes = GlobalSize(hglobal);
+            if max_bytes < 2 {
+                return None;
+            }
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_units = (max_bytes / 2).min(4096);
+            let slice = std::slice::from_raw_parts(ptr, max_units);
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let text = String::from_utf16_lossy(&slice[..len]);
+            let _ = GlobalUnlock(hglobal);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_windows_clipboard_text() -> Option<String> {
+    None
 }
 
 #[derive(Clone, Debug, Serialize)]

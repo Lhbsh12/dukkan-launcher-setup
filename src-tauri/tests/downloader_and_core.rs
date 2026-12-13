@@ -16,7 +16,8 @@ use dukkan_setup::{
     gamedownloader::{
         DownloadMode, DownloaderConfig, GameManifestV2, MANIFEST_PUBLIC_KEY, ManifestFile,
         ManifestMirror, compute_roots_hash, detect_offline_bundle, download_game_data,
-        export_file_checklist, import_offline_bundle, parse_and_verify_manifest, verify_and_repair,
+        export_file_checklist, fetch_verified_manifest_with_timeout, import_offline_bundle,
+        import_offline_bundle_with_progress, parse_and_verify_manifest, verify_and_repair,
     },
     installer::{PORT_RELEASE_PUBLIC_KEY, install_verified_port},
     preflight::{DiskSpaceProvider, FilesystemChecker},
@@ -1126,4 +1127,148 @@ async fn http_200_non_range_mirror_fallback_downloads_byte_exact_across_multiple
 
     assert_eq!(out.status, "completed");
     assert_eq!(fs::read(dest.path().join("bin/no-range.bin")).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn read_only_verify_never_mutates_files_reports_missing_and_emits_progress() {
+    let payload = deterministic_bytes(99, 4096);
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.1".to_owned(),
+        total_bytes: payload.len() as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![ManifestFile {
+            path: "bin/expected.bin".to_owned(),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+            critical: true,
+            mirrors: vec![ManifestMirror {
+                url: "https://cdn.dukkangames.com/data/2026.12.1/bin/expected.bin".to_owned(),
+                priority: 1,
+            }],
+        }],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dest.path().join("bin")).unwrap();
+    let existing = dest.path().join("bin/expected.bin");
+    fs::write(&existing, b"USER-OWN-UNRELATED-FILE").unwrap();
+
+    let cfg = DownloaderConfig {
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    let mut stages = Vec::new();
+    let rep = verify_and_repair(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        &cfg,
+        false,
+        None,
+        |evt| stages.push(evt.stage),
+    )
+    .await
+    .unwrap();
+
+    assert!(!rep.ok, "Mismatched folder must NOT report ok=true");
+    assert_eq!(rep.missing_unrepaired, 1);
+    assert!(rep.quarantined_files.is_empty(), "Read-only verify must NOT quarantine user files");
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        b"USER-OWN-UNRELATED-FILE",
+        "User file must remain untouched on read-only verify"
+    );
+    assert!(stages.iter().any(|s| s == "verifying"));
+}
+
+#[tokio::test]
+async fn manifest_fetch_rejects_non_https_remote_urls_and_offline_import_respects_cancel() {
+    let err = fetch_verified_manifest_with_timeout(
+        &Client::new(),
+        "http://cdn.dukkangames.com/data/data-manifest.json",
+        MANIFEST_PUBLIC_KEY,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(err.is_err());
+    assert!(err.unwrap_err().to_string().contains("HTTPS"));
+
+    // Verify offline import cancellation + progress emission
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(bundle_dir.join("bin")).unwrap();
+    let data = deterministic_bytes(55, 2048);
+    fs::write(bundle_dir.join("bin/a.bin"), &data).unwrap();
+
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.1".to_owned(),
+        total_bytes: data.len() as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![ManifestFile {
+            path: "bin/a.bin".to_owned(),
+            size: data.len() as u64,
+            sha256: sha256_hex(&data),
+            critical: true,
+            mirrors: vec![ManifestMirror {
+                url: "https://cdn.dukkangames.com/data/2026.12.1/bin/a.bin".to_owned(),
+                priority: 1,
+            }],
+        }],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+    fs::write(
+        bundle_dir.join("data-manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let cfg = DownloaderConfig {
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    let cancel = AtomicBool::new(true);
+    let cancelled = import_offline_bundle_with_progress(
+        &bundle_dir,
+        &target_dir,
+        &kp.pub_raw,
+        &cfg,
+        Some(&cancel),
+        |_| {},
+    )
+    .unwrap();
+    assert!(!cancelled.ok);
+    assert_eq!(cancelled.verified_ok, 0);
+
+    let mut import_stages = Vec::new();
+    let ok_cancel = AtomicBool::new(false);
+    let imported = import_offline_bundle_with_progress(
+        &bundle_dir,
+        &target_dir,
+        &kp.pub_raw,
+        &cfg,
+        Some(&ok_cancel),
+        |evt| import_stages.push(evt.stage),
+    )
+    .unwrap();
+    assert!(imported.ok);
+    assert!(import_stages.iter().any(|s| s == "importing"));
 }
