@@ -18,12 +18,15 @@ use dukkan_setup::{
         DownloadMode, DownloaderConfig, GameManifestV2, MANIFEST_PUBLIC_KEY, ManifestFile,
         ManifestMirror, compute_roots_hash, detect_offline_bundle, download_game_data,
         export_file_checklist, fetch_verified_manifest_with_timeout, import_offline_bundle,
-        import_offline_bundle_with_progress, parse_and_verify_manifest, verify_and_repair,
+        import_offline_bundle_with_progress, parse_and_verify_manifest,
+        sha256_file_hex_async_cancellable, verify_and_repair,
     },
     installer::{
         MAX_CHECKSUMS_BYTES, MAX_SIGNATURE_BYTES, PORT_RELEASE_PUBLIC_KEY, install_verified_port,
+        save_port_config,
     },
     preflight::{DiskSpaceProvider, FilesystemChecker},
+    resolve_initial_locale_and_game_dir,
     telemetry::{TelemetryReport, send_telemetry},
 };
 use reqwest::Client;
@@ -1359,7 +1362,30 @@ async fn verify_and_repair_cancellation_reports_paused_cleanly_without_claiming_
         ..DownloaderConfig::default()
     };
 
-    // Cancel after first file starts verifying in read-only mode
+    // 1. Cancel immediately when file 0 starts verifying -> aborts before hashing file 0
+    let cancel_mid = Arc::new(AtomicBool::new(false));
+    let cancel_mid_cb = Arc::clone(&cancel_mid);
+    let mid_rep = verify_and_repair(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        &cfg,
+        false,
+        Some(&cancel_mid),
+        move |_evt| {
+            cancel_mid_cb.store(true, Ordering::SeqCst);
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!mid_rep.ok);
+    assert!(mid_rep.cancelled);
+    assert_eq!(mid_rep.verified_ok, 0);
+    assert_eq!(mid_rep.missing_unrepaired, 0);
+    assert!(!dest.path().join("download-state.json").exists());
+
+    // 2. Cancel when file 1 starts verifying -> file 0 verified, file 1 skipped cleanly
     let cancel_ro = Arc::new(AtomicBool::new(false));
     let cancel_ro_cb = Arc::clone(&cancel_ro);
     let mut ro_stages = Vec::new();
@@ -1373,7 +1399,9 @@ async fn verify_and_repair_cancellation_reports_paused_cleanly_without_claiming_
         Some(&cancel_ro),
         move |evt| {
             ro_stages.push(evt.stage);
-            cancel_ro_cb.store(true, Ordering::SeqCst);
+            if evt.files_done >= 1 {
+                cancel_ro_cb.store(true, Ordering::SeqCst);
+            }
         },
     )
     .await
@@ -1661,4 +1689,289 @@ async fn installer_rejects_oversized_checksums_and_signature_files() {
         "Unexpected error for oversized SHA256SUMS.txt.sig: {err_sig}"
     );
     srv.abort();
+}
+
+#[tokio::test]
+async fn installer_rejects_replayed_signed_tag_header() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zip_file = tmp.path().join("pkg.zip");
+    {
+        let f = File::create(&zip_file).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        w.start_file("whiskey-launcher.exe", SimpleFileOptions::default()).unwrap();
+        w.write_all(b"MZ-OLD-RELEASE").unwrap();
+        w.finish().unwrap();
+    }
+    let zip_bytes = fs::read(&zip_file).unwrap();
+    let zip_sha = sha256_hex(&zip_bytes);
+
+    // Validly signed SHA256SUMS.txt for v0.1.1-dukkan.1, replayed against API claiming v0.1.1-dukkan.9
+    let replayed_sums = format!(
+        "# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.1\n{zip_sha}  dukkan-port-win64.zip\n"
+    )
+    .into_bytes();
+    let kp = TestKeypair::generate();
+    let replayed_sig = kp.sign_bytes_hex(&replayed_sums);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let release_json = format!(
+        r#"{{"tag_name":"v0.1.1-dukkan.9","assets":[{{"name":"dukkan-port-win64.zip","browser_download_url":"http://127.0.0.1:{port}/dl/port.zip","size":{}}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{port}/dl/sums","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{port}/dl/sig","size":{}}}]}}"#,
+        zip_bytes.len(),
+        replayed_sums.len(),
+        replayed_sig.len()
+    );
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let rj = release_json.clone();
+            let sb = replayed_sums.clone();
+            let sgb = replayed_sig.clone();
+            let zb = zip_bytes.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let (ct, body): (&str, Vec<u8>) = match path {
+                    "/repos/Lhbsh12/dukkan-port/releases/latest" => ("application/json", rj.into_bytes()),
+                    "/dl/sums" => ("text/plain", sb),
+                    "/dl/sig" => ("text/plain", sgb),
+                    "/dl/port.zip" => ("application/zip", zb),
+                    _ => {
+                        let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    }
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            });
+        }
+    });
+
+    let out_dir = tmp.path().join("ReplayedPort");
+    let err = install_verified_port(
+        &Client::new(),
+        &format!("http://127.0.0.1:{port}"),
+        "Lhbsh12/dukkan-port",
+        &out_dir,
+        &out_dir.join("config.json"),
+        "en",
+        None,
+        &kp.pub_raw,
+        false,
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    srv.abort();
+    assert!(
+        err.to_string().contains("header"),
+        "Expected signed header mismatch rejection, got: {err}"
+    );
+    assert!(!out_dir.join("whiskey-launcher.exe").exists());
+}
+
+#[tokio::test]
+async fn evaluate_existing_folder_cancels_during_slow_manifest_and_reports_config_save_error() {
+    // Slow server that stalls manifest response for 5s so user Pause hits mid-fetch
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let slow_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let _ = s.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n").await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let game_dir = tmp.path().join("MyGame");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::write(game_dir.join("file.bin"), b"data").unwrap();
+    let cfg_path = tmp.path().join("Port").join("config.json");
+    let cfg = DownloaderConfig {
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_trigger.store(true, Ordering::SeqCst);
+    });
+
+    let started = std::time::Instant::now();
+    let res = evaluate_existing_folder(
+        &Client::new(),
+        &game_dir.to_string_lossy(),
+        Some(&format!("http://127.0.0.1:{port}/slow-manifest.json")),
+        MANIFEST_PUBLIC_KEY,
+        &cfg_path,
+        &MockFs("NTFS"),
+        &cfg,
+        Some(&cancel),
+        |_| {},
+    )
+    .await;
+    slow_srv.abort();
+
+    assert!(!res.ok);
+    assert!(res.cancelled, "Cancelling during slow manifest fetch must NOT fall through to offline save");
+    assert!(!cfg_path.exists(), "Cancelled check must NEVER write config.json");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "Cancel during manifest wait should return promptly, took {:?}",
+        started.elapsed()
+    );
+
+    // Config save failure (config_path is an existing directory) must return ok=false
+    let bad_cfg_dir = tmp.path().join("unwritable-config-dir");
+    fs::create_dir_all(&bad_cfg_dir).unwrap();
+    let save_err_res = evaluate_existing_folder(
+        &Client::new(),
+        &game_dir.to_string_lossy(),
+        None,
+        MANIFEST_PUBLIC_KEY,
+        &bad_cfg_dir,
+        &MockFs("NTFS"),
+        &cfg,
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(!save_err_res.ok, "Config save failure must not report ok=true");
+    assert!(!save_err_res.cancelled);
+    assert!(save_err_res.message_en.to_ascii_lowercase().contains("save"));
+    assert!(save_err_res.message_ar.contains("تعذر حفظ"));
+}
+
+#[tokio::test]
+async fn verify_and_repair_reports_disk_full_and_rejects_fat32_cleanly() {
+    let payload = deterministic_bytes(88, 16 * 1024);
+    let mut routes = BTreeMap::new();
+    routes.insert("/big.bin".to_owned(), make_route(payload.clone()));
+    let (base, srv) = spawn_mock_http_server(routes).await;
+
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.1".to_owned(),
+        total_bytes: payload.len() as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![ManifestFile {
+            path: "bin/big.bin".to_owned(),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+            critical: true,
+            mirrors: vec![ManifestMirror {
+                url: format!("{base}/big.bin"),
+                priority: 1,
+            }],
+        }],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+
+    // 1. FAT32 rejected cleanly in refetch_missing=true mode
+    let fat_cfg = DownloaderConfig {
+        api_base: None,
+        fs_checker: Arc::new(MockFs("FAT32")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+    let fat_rep = verify_and_repair(&Client::new(), &manifest, &kp.pub_raw, dest.path(), &fat_cfg, true, None, |_| {})
+        .await
+        .unwrap();
+    assert!(!fat_rep.ok);
+    assert!(fat_rep.message_en.contains("FAT32"));
+    assert!(fat_rep.message_ar.contains("FAT32"));
+
+    // 2. Disk full reported with space guidance instead of claiming file is damaged
+    let full_cfg = DownloaderConfig {
+        chunk_size: 4096,
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(100)))),
+        ..DownloaderConfig::default()
+    };
+    let full_rep = verify_and_repair(&Client::new(), &manifest, &kp.pub_raw, dest.path(), &full_cfg, true, None, |_| {})
+        .await
+        .unwrap();
+    srv.abort();
+    assert!(!full_rep.ok);
+    assert!(!full_rep.cancelled);
+    assert!(
+        full_rep.message_en.to_ascii_lowercase().contains("space"),
+        "Disk full repair should mention space, got: {}",
+        full_rep.message_en
+    );
+    assert!(
+        full_rep.message_ar.contains("مساحة"),
+        "Arabic disk full message should mention space, got: {}",
+        full_rep.message_ar
+    );
+}
+
+#[tokio::test]
+async fn initial_wizard_state_preserves_saved_and_legacy_game_path_and_async_hash_cancels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let existing_game = tmp.path().join("SavedGameDir");
+    fs::create_dir_all(&existing_game).unwrap();
+    let fallback_game = tmp.path().join("DefaultGameData");
+    let primary_cfg = tmp.path().join("Port").join("config.json");
+    let legacy_cfg = tmp.path().join("Whiskey").join("config.json");
+
+    // Legacy Whiskey config preserves both language and existing gamePath
+    save_port_config(&legacy_cfg, Some("ar"), Some(&existing_game.to_string_lossy())).unwrap();
+    let (lang, dir) = resolve_initial_locale_and_game_dir(
+        &primary_cfg,
+        &legacy_cfg,
+        "en".to_owned(),
+        fallback_game.clone(),
+    );
+    assert_eq!(lang, "ar");
+    assert_eq!(dir, existing_game);
+
+    // Nonexistent saved folder falls back to default safely
+    save_port_config(&primary_cfg, Some("en"), Some(&tmp.path().join("DeletedDrive").to_string_lossy())).unwrap();
+    let (lang2, dir2) = resolve_initial_locale_and_game_dir(
+        &primary_cfg,
+        &legacy_cfg,
+        "ar".to_owned(),
+        fallback_game.clone(),
+    );
+    assert_eq!(lang2, "en");
+    assert_eq!(dir2, fallback_game);
+
+    // Async cancellable hash computes exact digest and aborts cleanly when cancel_flag is set
+    let sample = existing_game.join("sample.bin");
+    let data = deterministic_bytes(7, 512 * 1024);
+    fs::write(&sample, &data).unwrap();
+    let ok_flag = AtomicBool::new(false);
+    let computed = sha256_file_hex_async_cancellable(&sample, Some(&ok_flag))
+        .await
+        .unwrap();
+    assert_eq!(computed.as_deref(), Some(sha256_hex(&data).as_str()));
+
+    let cancel_flag = AtomicBool::new(true);
+    let aborted = sha256_file_hex_async_cancellable(&sample, Some(&cancel_flag))
+        .await
+        .unwrap();
+    assert_eq!(aborted, None);
 }

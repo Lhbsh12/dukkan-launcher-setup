@@ -1,9 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,6 +19,7 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 
 use crate::{
     activation::atomic_write_bytes,
@@ -644,6 +648,81 @@ fn backoff_with_jitter(base: Duration, attempt: u32) -> Duration {
     Duration::from_millis(total_ms)
 }
 
+pub fn sha256_file_hex_cancellable(
+    path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Option<String>> {
+    if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Ok(None);
+    }
+    let mut file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Ok(None);
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
+}
+
+pub async fn sha256_file_hex_async_cancellable(
+    path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Option<String>> {
+    if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Ok(None);
+    }
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("Opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Ok(None);
+        }
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some(hex::encode(hasher.finalize())))
+}
+
+fn copy_file_cancellable(
+    src: &Path,
+    dst: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<bool> {
+    if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Ok(false);
+    }
+    let mut reader = File::open(src).with_context(|| format!("Opening {}", src.display()))?;
+    let mut writer = File::create(dst).with_context(|| format!("Creating {}", dst.display()))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Ok(false);
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+    }
+    writer.flush()?;
+    Ok(true)
+}
+
 fn is_storage_full_error(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
@@ -1040,6 +1119,9 @@ async fn download_single_file_resumable<F>(
 where
     F: FnMut(DownloadProgressEvent),
 {
+    if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(ChunkTransferError::Aborted);
+    }
     let final_path = safe_join(target_dir, &mf.path)
         .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
     if let Some(parent) = final_path.parent() {
@@ -1048,14 +1130,20 @@ where
     }
 
     if final_path.is_file() {
-        if let Ok(meta) = fs::metadata(&final_path) {
-            if meta.len() == mf.size && sha256_file_hex(&final_path).ok().as_deref() == Some(mf.sha256.as_str()) {
-                if let Some(entry) = journal.files.get_mut(&mf.path) {
-                    entry.status = FileJournalStatus::Verified;
-                    entry.bytes_committed = mf.size;
+        if let Ok(meta) = fs::metadata(&final_path)
+            && meta.len() == mf.size
+        {
+            match sha256_file_hex_async_cancellable(&final_path, cancel_flag).await {
+                Ok(None) => return Err(ChunkTransferError::Aborted),
+                Ok(Some(actual)) if actual == mf.sha256 => {
+                    if let Some(entry) = journal.files.get_mut(&mf.path) {
+                        entry.status = FileJournalStatus::Verified;
+                        entry.bytes_committed = mf.size;
+                    }
+                    let _ = save_journal(target_dir, journal);
+                    return Ok(());
                 }
-                let _ = save_journal(target_dir, journal);
-                return Ok(());
+                _ => {}
             }
         }
         if let Ok(qpath) = quarantine_file(target_dir, &final_path, &mf.path) {
@@ -1211,8 +1299,12 @@ where
 
         let part_meta = fs::metadata(&part_path)
             .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
-        let part_sha = sha256_file_hex(&part_path)
-            .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+        let Some(part_sha) = sha256_file_hex_async_cancellable(&part_path, cancel_flag)
+            .await
+            .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?
+        else {
+            return Err(ChunkTransferError::Aborted);
+        };
 
         if part_meta.len() == mf.size && part_sha == mf.sha256 {
             if final_path.exists() {
@@ -1378,6 +1470,26 @@ where
         }
     }
     let probes = probe_mirrors(client, &probe_urls).await;
+    if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        save_journal(target_dir, &mut journal)?;
+        return Ok(DownloadOutcome {
+            status: "paused_aborted".to_owned(),
+            degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else { 1 },
+            verify_result: "failed".to_owned(),
+            files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+            files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+            files_repaired: 0,
+            bytes_transferred: 0,
+            total_bytes: selected_total_bytes,
+            mirror_switches: 0,
+            retry_count: 0,
+            host_used: "none".to_owned(),
+            quarantined_files: Vec::new(),
+            deficit_bytes: None,
+            message_en: "Download paused cleanly; resume anytime from saved progress.".to_owned(),
+            message_ar: "تم إيقاف التحميل مؤقتاً مع حفظ التقدم للاستئناف لاحقاً.".to_owned(),
+        });
+    }
 
     let mut pool = HostHealthPool::new(cfg.breaker_threshold, cfg.breaker_cooldown);
     let mut bytes_transferred = 0u64;
@@ -1597,6 +1709,28 @@ where
 {
     verify_manifest_v2(manifest, public_key)?;
     if refetch_missing {
+        let fs_name = cfg
+            .fs_checker
+            .filesystem_name(target_dir)
+            .unwrap_or_else(|_| "UNKNOWN".to_owned());
+        if is_fat32_or_fat(&fs_name) {
+            let check = validate_target_filesystem(&fs_name);
+            return Ok(VerifyRepairReport {
+                ok: false,
+                cancelled: false,
+                verified_ok: 0,
+                repaired: 0,
+                fetched_deferred: 0,
+                missing_unrepaired: manifest.files.len(),
+                quarantined_files: Vec::new(),
+                bytes_transferred: 0,
+                mirror_switches: 0,
+                retry_count: 0,
+                host_used: "local-verify".to_owned(),
+                message_en: check.detail_en,
+                message_ar: check.detail_ar,
+            });
+        }
         fs::create_dir_all(target_dir)?;
     }
 
@@ -1612,6 +1746,7 @@ where
     let mut fetched_deferred = 0usize;
     let mut missing_unrepaired = 0usize;
     let mut cancelled = false;
+    let mut disk_full_deficit: Option<u64> = None;
     let mut files_checked = 0usize;
     let mut quarantined_files = Vec::new();
     let mut bytes_transferred = 0u64;
@@ -1622,7 +1757,7 @@ where
     let total_files = manifest.files.len();
     let mut scanned_bytes = 0u64;
     for (idx, mf) in manifest.files.iter().enumerate() {
-        if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
             cancelled = true;
             break;
         }
@@ -1635,6 +1770,10 @@ where
             active_host: sanitize_host_label(&last_host),
             stage: "verifying".to_owned(),
         });
+        if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            cancelled = true;
+            break;
+        }
         let was_deferred = journal
             .as_ref()
             .and_then(|j| j.files.get(&mf.path))
@@ -1645,8 +1784,18 @@ where
         let mut was_corrupt = false;
         if dest.is_file() {
             let meta = fs::metadata(&dest)?;
-            let sha = sha256_file_hex(&dest)?;
-            if meta.len() == mf.size && sha == mf.sha256 {
+            let matched = if meta.len() == mf.size {
+                match sha256_file_hex_async_cancellable(&dest, cancel_flag).await? {
+                    Some(sha) => sha == mf.sha256,
+                    None => {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            } else {
+                false
+            };
+            if matched {
                 verified_ok += 1;
                 if let Some(entry) = journal.as_mut().and_then(|j| j.files.get_mut(&mf.path)) {
                     entry.status = FileJournalStatus::Verified;
@@ -1707,6 +1856,11 @@ where
                         cancelled = true;
                         break;
                     }
+                    Err(ChunkTransferError::DiskFull { deficit_bytes }) => {
+                        missing_unrepaired += 1;
+                        disk_full_deficit = Some(deficit_bytes);
+                        break;
+                    }
                     Err(_) => {
                         missing_unrepaired += 1;
                     }
@@ -1721,19 +1875,28 @@ where
 
     on_progress(DownloadProgressEvent {
         current_file: String::new(),
-        files_done: if cancelled { files_checked } else { total_files },
+        files_done: if cancelled || disk_full_deficit.is_some() {
+            files_checked
+        } else {
+            total_files
+        },
         files_total: total_files,
         bytes_done: scanned_bytes.min(manifest.total_bytes),
         total_bytes: manifest.total_bytes,
         active_host: sanitize_host_label(&last_host),
-        stage: if cancelled { "paused" } else { "done" }.to_owned(),
+        stage: if cancelled || disk_full_deficit.is_some() {
+            "paused"
+        } else {
+            "done"
+        }
+        .to_owned(),
     });
 
     if let Some(ref mut j) = journal {
         save_journal(target_dir, j)?;
     }
 
-    let ok = !cancelled && missing_unrepaired == 0;
+    let ok = !cancelled && disk_full_deficit.is_none() && missing_unrepaired == 0;
     let verify_result = if cancelled {
         "cancelled".to_owned()
     } else if !ok {
@@ -1780,6 +1943,16 @@ where
                 "تم إيقاف فحص المجلد مؤقتاً. اضغط «اعتماد هذا المجلد» مجدداً عندما تكون جاهزاً.".to_owned(),
             )
         }
+    } else if let Some(deficit) = disk_full_deficit {
+        let deficit_gb = format_gb(deficit).max(0.01);
+        (
+            format!(
+                "Repair paused because the drive ran out of space. Free up at least {deficit_gb:.2} GB and click 'Verify / Repair Files' again — your progress is saved."
+            ),
+            format!(
+                "توقف الإصلاح لعدم وجود مساحة كافية على القرص. حرّر {deficit_gb:.2} غيغابايت على الأقل ثم اضغط «فحص وإصلاح الملفات» مجدداً — تم حفظ التقدم."
+            ),
+        )
     } else if ok {
         (
             format!(
@@ -1936,6 +2109,10 @@ where
             active_host: "offline-bundle".to_owned(),
             stage: "importing".to_owned(),
         });
+        if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            cancelled = true;
+            break;
+        }
         let src = safe_join(bundle_dir, &mf.path)?;
         let dst = safe_join(target_dir, &mf.path)?;
         if !src.is_file() {
@@ -1945,8 +2122,18 @@ where
             continue;
         }
         let meta = fs::metadata(&src)?;
-        let sha = sha256_file_hex(&src)?;
-        if meta.len() != mf.size || sha != mf.sha256 {
+        let src_valid = if meta.len() == mf.size {
+            match sha256_file_hex_cancellable(&src, cancel_flag)? {
+                Some(sha) => sha == mf.sha256,
+                None => {
+                    cancelled = true;
+                    break;
+                }
+            }
+        } else {
+            false
+        };
+        if !src_valid {
             let qdir = target_dir.join(".quarantine");
             let _ = fs::create_dir_all(&qdir);
             let safe_name = mf.path.replace(['/', '\\', ':'], "_");
@@ -1959,7 +2146,7 @@ where
             processed_bytes = processed_bytes.saturating_add(mf.size);
             continue;
         }
-        if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
             cancelled = true;
             break;
         }
@@ -1967,9 +2154,21 @@ where
             fs::create_dir_all(parent)?;
         }
         let tmp_dst = part_path_for(target_dir, &mf.path)?;
-        fs::copy(&src, &tmp_dst)?;
-        if sha256_file_hex(&tmp_dst)? != mf.sha256 {
-            bail!("Imported file failed post-copy SHA-256 check: {}", mf.path);
+        if !copy_file_cancellable(&src, &tmp_dst, cancel_flag)? {
+            cancelled = true;
+            break;
+        }
+        match sha256_file_hex_cancellable(&tmp_dst, cancel_flag)? {
+            None => {
+                let _ = fs::remove_file(&tmp_dst);
+                cancelled = true;
+                break;
+            }
+            Some(post_sha) if post_sha != mf.sha256 => {
+                let _ = fs::remove_file(&tmp_dst);
+                bail!("Imported file failed post-copy SHA-256 check: {}", mf.path);
+            }
+            Some(_) => {}
         }
         if dst.exists() {
             let _ = fs::remove_file(&dst);

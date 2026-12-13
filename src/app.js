@@ -18,6 +18,13 @@
     dataReady: false,
     downloadPaused: false,
     busy: false,
+    preflightBusy: false,
+    preflightSeq: 0,
+    dialogOpen: false,
+    portStageKey: 'readyLabel',
+    portStageRaw: null,
+    dataStageKey: 'readyLabel',
+    dataStageVars: {},
     portRepo: 'Lhbsh12/dukkan-port',
     portDir: '',
     gameDataDir: '',
@@ -75,7 +82,26 @@
     if (installBtn) {
       installBtn.textContent = state.portInstalled ? t('btnReinstallPort') : t('btnInstallPort');
     }
-    if (nextBtn) nextBtn.disabled = !state.portInstalled;
+    if (nextBtn) nextBtn.disabled = state.busy || !state.portInstalled;
+  }
+
+  function setPortProgressStage(stageKey, rawFallback = null) {
+    state.portStageKey = stageKey;
+    state.portStageRaw = rawFallback;
+    const el = document.getElementById('port-progress-stage');
+    if (el) el.textContent = stageKey ? t(stageKey) : String(rawFallback || '');
+  }
+
+  function setDataProgressLabel(stageKey, vars = {}) {
+    state.dataStageKey = stageKey;
+    state.dataStageVars = vars;
+    const el = document.getElementById('data-progress-label');
+    if (el) el.textContent = t(stageKey, vars);
+  }
+
+  function renderProgressLabels() {
+    setPortProgressStage(state.portStageKey, state.portStageRaw);
+    setDataProgressLabel(state.dataStageKey, state.dataStageVars);
   }
 
   function renderPreflightItems(rep) {
@@ -126,10 +152,11 @@
     document.getElementById('welcome-lang-ar')?.classList.toggle('is-selected', state.lang === 'ar');
     document.getElementById('welcome-lang-en')?.classList.toggle('is-selected', state.lang === 'en');
 
-    // Re-translate dynamic sections cleanly
+    // Re-translate dynamic sections cleanly without breaking active busy locks or progress labels
     renderCachedBanner();
     renderOfflineBanner();
     renderPortInstalledUi();
+    renderProgressLabels();
     if (state.lastPreflightReport) renderPreflightItems(state.lastPreflightReport);
     if (state.downloadPaused) {
       document.getElementById('btn-start-full').textContent = t('btnResumeDownload');
@@ -143,15 +170,22 @@
     for (let i = 1; i <= 6; i++) {
       const span = document.createElement('span');
       span.className = 'step-pill' + (i === state.step ? ' is-active' : i < state.step ? ' is-done' : '');
+      if (i === state.step) span.setAttribute('aria-current', 'step');
       span.textContent = String(i);
       container.append(span);
     }
   }
 
   const BUSY_LOCKED_CONTROLS = [
+    '#activation-code-input',
+    '#btn-paste-code',
+    '#btn-activate',
+    '#btn-use-cached',
+    '#btn-activation-continue-inline',
     '#btn-install-port',
     '#btn-browse-port',
     '#port-install-dir',
+    '#chk-shortcuts',
     '#btn-start-full',
     '#btn-start-critical',
     '#btn-repair-data',
@@ -176,7 +210,7 @@
         const restoreDisabled = btn.dataset.wasDisabled === '1';
         delete btn.dataset.wasDisabled;
         if (btn.id === 'btn-s2-next') btn.disabled = !state.activated;
-        else if (btn.id === 'btn-s3-next') btn.disabled = !state.preflightOk;
+        else if (btn.id === 'btn-s3-next') btn.disabled = state.preflightBusy || !state.preflightOk;
         else if (btn.id === 'btn-s4-next') btn.disabled = !state.portInstalled;
         else if (btn.id === 'btn-s5-next') btn.disabled = !state.dataReady;
         else btn.disabled = restoreDisabled;
@@ -193,23 +227,21 @@
 
   function startDataProgress(labelKey) {
     setProgress('data-progress-bar', null);
-    const labelEl = document.getElementById('data-progress-label');
+    setDataProgressLabel(labelKey);
     const pctEl = document.getElementById('data-progress-pct');
-    if (labelEl) labelEl.textContent = t(labelKey);
     if (pctEl) pctEl.textContent = '…';
   }
 
   function finalizeDataProgress(completed) {
-    const labelEl = document.getElementById('data-progress-label');
     const pctEl = document.getElementById('data-progress-pct');
     if (completed) {
       setProgress('data-progress-bar', 100);
       if (pctEl) pctEl.textContent = '100%';
-      if (labelEl) labelEl.textContent = t('downloadDone');
+      setDataProgressLabel('downloadDone');
     } else {
       setProgress('data-progress-bar', 0);
       if (pctEl) pctEl.textContent = '0%';
-      if (labelEl) labelEl.textContent = t('readyLabel');
+      setDataProgressLabel('readyLabel');
     }
   }
 
@@ -272,6 +304,29 @@
       .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '');
   }
 
+  const STRICT_CODE_RE = /DKN[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4})[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4})[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4})/;
+  const LOOSE_CODE_RE = /DKN[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})/;
+
+  function extractPastedCode(raw) {
+    const cleaned = normalizeArabicDigits(raw).toUpperCase();
+    const strict = cleaned.match(STRICT_CODE_RE);
+    if (strict) return `DKN-${strict[1]}-${strict[2]}-${strict[3]}`;
+    const loose = cleaned.match(LOOSE_CODE_RE);
+    if (loose) return `DKN-${loose[1]}-${loose[2]}-${loose[3]}`;
+    if (/https?:\/\//i.test(cleaned)) return null;
+    const trimmed = cleaned.trim();
+    if (trimmed.length <= 24 && /^[A-Z0-9\s-]+$/.test(trimmed)) {
+      const alnum = trimmed.replace(/[^A-Z0-9]/g, '');
+      if (alnum.length === 12) {
+        return `DKN-${alnum.slice(0, 4)}-${alnum.slice(4, 8)}-${alnum.slice(8, 12)}`;
+      }
+      if (alnum.length === 15 && alnum.startsWith('DKN')) {
+        return `DKN-${alnum.slice(3, 7)}-${alnum.slice(7, 11)}-${alnum.slice(11, 15)}`;
+      }
+    }
+    return null;
+  }
+
   /**
    * Smart masked formatter that:
    * - Never traps backspace on D / DK / DKN
@@ -281,7 +336,7 @@
   function formatCodeInput(raw, { isPaste = false } = {}) {
     const cleaned = normalizeArabicDigits(raw).toUpperCase();
     if (isPaste || cleaned.length > 22) {
-      const match = cleaned.match(/DKN[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})/);
+      const match = cleaned.match(STRICT_CODE_RE) || cleaned.match(LOOSE_CODE_RE);
       if (match) {
         return `DKN-${match[1]}-${match[2]}-${match[3]}`;
       }
@@ -344,11 +399,20 @@
   }
 
   async function runPreflight() {
+    const seq = ++state.preflightSeq;
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
     const manifestUrl = document.getElementById('manifest-url-input').value.trim();
     const loading = document.getElementById('preflight-loading');
     const list = document.getElementById('preflight-list');
+    const nextBtn = document.getElementById('btn-s3-next');
+    const browseBtn = document.getElementById('btn-browse-data-s3');
+    const recheckBtn = document.getElementById('btn-recheck');
+
+    state.preflightBusy = true;
     syncGameDirInputs(targetDir);
+    if (nextBtn) nextBtn.disabled = true;
+    if (browseBtn) browseBtn.disabled = true;
+    if (recheckBtn) recheckBtn.disabled = true;
     if (loading) loading.hidden = false;
     if (list) list.replaceChildren();
     try {
@@ -357,25 +421,37 @@
         manifestUrl: manifestUrl || null,
         fallbackTotalBytes: null
       });
+      if (seq !== state.preflightSeq) return;
       state.lastPreflightReport = rep;
       renderPreflightItems(rep);
       state.preflightOk = Boolean(rep.canProceed);
-      document.getElementById('btn-s3-next').disabled = !state.preflightOk;
     } catch (err) {
+      if (seq !== state.preflightSeq) return;
       state.preflightOk = false;
-      document.getElementById('btn-s3-next').disabled = true;
       if (list) list.textContent = String(err);
     } finally {
-      if (loading) loading.hidden = true;
+      if (seq === state.preflightSeq) {
+        state.preflightBusy = false;
+        if (loading) loading.hidden = true;
+        if (browseBtn) browseBtn.disabled = false;
+        if (recheckBtn) recheckBtn.disabled = false;
+        if (nextBtn) nextBtn.disabled = state.busy || !state.preflightOk;
+      }
     }
   }
 
   async function pickDirectory() {
-    const selected = await dialog.open({ directory: true, multiple: false });
-    return typeof selected === 'string' && selected ? selected : null;
+    if (state.dialogOpen) return null;
+    state.dialogOpen = true;
+    try {
+      const selected = await dialog.open({ directory: true, multiple: false });
+      return typeof selected === 'string' && selected ? selected : null;
+    } finally {
+      state.dialogOpen = false;
+    }
   }
 
-  function translatePortStage(stage) {
+  function portStageKeyFor(stage) {
     const map = {
       fetching_release: 'stageFetchingRelease',
       verifying_signature: 'stageVerifyingSig',
@@ -384,7 +460,7 @@
       extracting: 'stageExtracting',
       done: 'stageDone'
     };
-    return map[stage] ? t(map[stage]) : stage;
+    return map[stage] || null;
   }
 
   async function bootstrap() {
@@ -457,6 +533,7 @@
   });
 
   document.getElementById('btn-paste-code').addEventListener('click', async () => {
+    if (state.busy) return;
     try {
       // Native Win32 clipboard read first — zero WebView2 permission popup!
       let clip = await invoke('read_clipboard_text');
@@ -464,10 +541,15 @@
         clip = await navigator.clipboard.readText();
       }
       if (clip) {
-        const formatted = formatCodeInput(clip, { isPaste: true });
-        codeInput.value = formatted;
-        updateCodeInputHint(formatted);
-        codeInput.focus();
+        const extracted = extractPastedCode(clip);
+        if (extracted) {
+          codeInput.value = extracted;
+          updateCodeInputHint(extracted);
+          codeInput.focus();
+        } else {
+          setStatus('activation-status', 'activation-status-text', t('pasteNoCode'), 'info');
+          codeInput.focus();
+        }
       } else {
         setStatus('activation-status', 'activation-status-text', t('pasteEmpty'), 'info');
         codeInput.focus();
@@ -479,19 +561,20 @@
   });
 
   document.getElementById('btn-use-cached').addEventListener('click', () => {
+    if (state.busy) return;
     state.activated = true;
     goToStep(3);
   });
   document.getElementById('btn-activation-continue-inline').addEventListener('click', () => {
-    if (state.activated) goToStep(3);
+    if (!state.busy && state.activated) goToStep(3);
   });
 
   document.getElementById('activation-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const btn = document.getElementById('btn-activate');
+    if (state.busy) return;
     const waBtn = document.getElementById('btn-activation-whatsapp');
     const inlineNext = document.getElementById('btn-activation-continue-inline');
-    btn.disabled = true;
+    setBusy(true);
     waBtn.hidden = true;
     inlineNext.hidden = true;
     try {
@@ -505,9 +588,7 @@
         state.activated = true;
         codeInput.setAttribute('aria-invalid', 'false');
         if (res.release?.repo) state.portRepo = res.release.repo;
-        document.getElementById('btn-s2-next').disabled = false;
         inlineNext.hidden = false;
-        inlineNext.focus();
       } else {
         codeInput.setAttribute('aria-invalid', 'true');
         if (res.whatsappUrl) {
@@ -518,20 +599,27 @@
     } catch (err) {
       setStatus('activation-status', 'activation-status-text', String(err), 'error');
     } finally {
-      btn.disabled = false;
+      setBusy(false);
+      if (state.activated && !inlineNext.hidden) {
+        inlineNext.focus();
+      }
     }
   });
 
   document.getElementById('btn-browse-data-s3').addEventListener('click', async () => {
+    if (state.preflightBusy || state.busy) return;
     const picked = await pickDirectory();
     if (picked) {
       syncGameDirInputs(picked);
       await runPreflight();
     }
   });
-  document.getElementById('btn-recheck').addEventListener('click', runPreflight);
+  document.getElementById('btn-recheck').addEventListener('click', () => {
+    if (!state.preflightBusy && !state.busy) runPreflight();
+  });
 
   document.getElementById('btn-browse-port').addEventListener('click', async () => {
+    if (state.busy) return;
     const picked = await pickDirectory();
     if (picked) {
       document.getElementById('port-install-dir').value = picked;
@@ -548,7 +636,7 @@
     const installDir = document.getElementById('port-install-dir').value.trim();
     state.portDir = installDir;
     setProgress('port-progress-bar', null);
-    document.getElementById('port-progress-stage').textContent = t('stageFetchingRelease');
+    setPortProgressStage('stageFetchingRelease');
     document.getElementById('port-progress-pct').textContent = '…';
     try {
       const res = await invoke('install_port', {
@@ -567,11 +655,11 @@
         'ok'
       );
       setProgress('port-progress-bar', 100);
-      document.getElementById('port-progress-stage').textContent = t('stageDone');
+      setPortProgressStage('stageDone');
       document.getElementById('port-progress-pct').textContent = '100%';
     } catch (err) {
       setProgress('port-progress-bar', 0);
-      document.getElementById('port-progress-stage').textContent = t('readyLabel');
+      setPortProgressStage('readyLabel');
       document.getElementById('port-progress-pct').textContent = '0%';
       setStatus('port-status', 'port-status-text', String(err), 'error');
     } finally {
@@ -607,7 +695,7 @@
     if (state.dataReady) goToStep(6);
   });
 
-  function showDataOutcome(ok, msg, { offerHelp = false, infoOnly = false } = {}) {
+  function showDataOutcome(ok, msg, { offerHelp = false, infoOnly = false, resetReady = true } = {}) {
     const kind = ok ? 'ok' : infoOnly ? 'info' : 'error';
     setStatus('data-status', 'data-status-text', msg, kind);
     const inlineNext = document.getElementById('btn-data-continue-inline');
@@ -619,8 +707,14 @@
     if (waBtn) waBtn.hidden = ok || !offerHelp;
     if (ok) {
       state.dataReady = true;
+      state.downloadPaused = false;
+      const btnFull = document.getElementById('btn-start-full');
+      if (btnFull) btnFull.textContent = t('btnDownloadFull');
       document.getElementById('btn-s5-next').disabled = false;
       inlineNext?.focus();
+    } else if (resetReady) {
+      state.dataReady = false;
+      document.getElementById('btn-s5-next').disabled = true;
     }
   }
 
@@ -703,15 +797,29 @@
   });
 
   document.getElementById('btn-export-checklist').addEventListener('click', async () => {
-    if (state.busy) return;
-    const destPath = await dialog.save({ defaultPath: 'dukkan-file-checklist.txt' });
+    if (state.busy || state.dialogOpen) return;
+    state.dialogOpen = true;
+    let destPath = null;
+    try {
+      destPath = await dialog.save({ defaultPath: 'dukkan-file-checklist.txt' });
+    } finally {
+      state.dialogOpen = false;
+    }
     if (!destPath || state.busy) return;
     setBusy(true);
     try {
       const url = document.getElementById('manifest-url-input').value.trim();
       const saved = await invoke('export_checklist', { manifestUrl: url, destPath });
+      const inlineNext = document.getElementById('btn-data-continue-inline');
+      const waBtn = document.getElementById('btn-data-whatsapp');
+      if (inlineNext) inlineNext.hidden = !state.dataReady;
+      if (waBtn) waBtn.hidden = true;
       setStatus('data-status', 'data-status-text', saved, 'ok');
     } catch (err) {
+      const inlineNext = document.getElementById('btn-data-continue-inline');
+      const waBtn = document.getElementById('btn-data-whatsapp');
+      if (inlineNext) inlineNext.hidden = true;
+      if (waBtn) waBtn.hidden = false;
       setStatus('data-status', 'data-status-text', String(err), 'error');
     } finally {
       setBusy(false);
@@ -818,7 +926,7 @@
     if (!state.busy) return;
     const p = evt.payload;
     if (!p) return;
-    document.getElementById('port-progress-stage').textContent = translatePortStage(p.stage);
+    setPortProgressStage(portStageKeyFor(p.stage), p.stage);
     if (p.totalBytes > 0) {
       const pct = Math.min(100, Math.round((p.bytesDownloaded / p.totalBytes) * 100));
       setProgress('port-progress-bar', pct);
@@ -837,7 +945,7 @@
     const p = evt.payload;
     if (!p) return;
     if (p.stage === 'paused') {
-      document.getElementById('data-progress-label').textContent = t('pausedLabel');
+      setDataProgressLabel('pausedLabel');
       return;
     }
     if (p.totalBytes > 0) {
@@ -854,7 +962,7 @@
             : p.stage === 'done'
               ? 'downloadDone'
               : 'downloadingStage';
-      document.getElementById('data-progress-label').textContent = t(stageKey, {
+      setDataProgressLabel(stageKey, {
         done: doneGb,
         total: totalGb
       });

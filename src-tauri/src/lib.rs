@@ -7,7 +7,10 @@ pub mod telemetry;
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -25,7 +28,7 @@ use crate::{
     installer::{
         DEFAULT_PORT_REPO, SETUP_VERSION, default_game_data_dir, default_port_config_path,
         default_port_install_dir, detect_installed_port, legacy_whiskey_config_path,
-        normalize_port_language, save_port_config,
+        load_saved_port_config, save_port_config,
     },
     preflight::{FilesystemChecker, is_fat32_or_fat},
 };
@@ -137,6 +140,45 @@ pub struct ExistingFolderResult {
     pub message_ar: String,
 }
 
+fn paused_existing_folder_result(path: &str) -> ExistingFolderResult {
+    ExistingFolderResult {
+        ok: false,
+        cancelled: true,
+        path: path.to_owned(),
+        verified: None,
+        message_en: "Folder check paused cleanly. Click 'Use This Folder' again when you're ready."
+            .to_owned(),
+        message_ar: "تم إيقاف فحص المجلد مؤقتاً. اضغط «اعتماد هذا المجلد» مجدداً عندما تكون جاهزاً."
+            .to_owned(),
+    }
+}
+
+fn config_save_error_result(path: &str, err: &anyhow::Error) -> ExistingFolderResult {
+    ExistingFolderResult {
+        ok: false,
+        cancelled: false,
+        path: path.to_owned(),
+        verified: None,
+        message_en: format!(
+            "Could not save your game folder settings ({err}). Make sure Dukkan Port is closed and try again."
+        ),
+        message_ar:
+            "تعذر حفظ إعدادات مجلد اللعبة. تأكد من إغلاق مشغّل دكّان بورت ثم حاول مجدداً."
+                .to_owned(),
+    }
+}
+
+async fn wait_for_cancel(cancel_flag: Option<&AtomicBool>) {
+    match cancel_flag {
+        Some(flag) => {
+            while !flag.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn evaluate_existing_folder<F>(
     client: &Client,
@@ -153,6 +195,9 @@ where
     F: FnMut(DownloadProgressEvent),
 {
     let trimmed = target_dir.trim();
+    if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return paused_existing_folder_result(trimmed);
+    }
     let path = PathBuf::from(trimmed);
     if !path.is_dir() {
         return ExistingFolderResult {
@@ -204,70 +249,87 @@ where
         };
     }
 
-    if let Some(url) = manifest_url.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(manifest) =
-            fetch_verified_manifest_with_timeout(client, url, public_key, Duration::from_secs(4)).await
-    {
-        return match verify_and_repair(
-            client,
-            &manifest,
-            public_key,
-            &path,
-            cfg,
-            false,
-            cancel_flag,
-            on_progress,
-        )
-        .await
-        {
-            Ok(rep) if rep.cancelled => ExistingFolderResult {
-                ok: false,
-                cancelled: true,
-                path: trimmed.to_owned(),
-                message_en: rep.message_en.clone(),
-                message_ar: rep.message_ar.clone(),
-                verified: Some(rep),
-            },
-            Ok(rep) if rep.ok => {
-                let _ = save_port_config(config_path, None, Some(trimmed));
-                ExistingFolderResult {
-                    ok: true,
-                    cancelled: false,
+    if let Some(url) = manifest_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let fetched = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel_flag) => {
+                return paused_existing_folder_result(trimmed);
+            }
+            res = fetch_verified_manifest_with_timeout(client, url, public_key, Duration::from_secs(4)) => res,
+        };
+        if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return paused_existing_folder_result(trimmed);
+        }
+        if let Ok(manifest) = fetched {
+            return match verify_and_repair(
+                client,
+                &manifest,
+                public_key,
+                &path,
+                cfg,
+                false,
+                cancel_flag,
+                on_progress,
+            )
+            .await
+            {
+                Ok(rep) if rep.cancelled => ExistingFolderResult {
+                    ok: false,
+                    cancelled: true,
                     path: trimmed.to_owned(),
                     message_en: rep.message_en.clone(),
                     message_ar: rep.message_ar.clone(),
                     verified: Some(rep),
+                },
+                Ok(rep) if rep.ok => {
+                    if let Err(err) = save_port_config(config_path, None, Some(trimmed)) {
+                        return config_save_error_result(trimmed, &err);
+                    }
+                    ExistingFolderResult {
+                        ok: true,
+                        cancelled: false,
+                        path: trimmed.to_owned(),
+                        message_en: rep.message_en.clone(),
+                        message_ar: rep.message_ar.clone(),
+                        verified: Some(rep),
+                    }
                 }
-            }
-            Ok(rep) => ExistingFolderResult {
-                ok: false,
-                cancelled: false,
-                path: trimmed.to_owned(),
-                message_en: format!(
-                    "This folder is missing {} expected game file(s) ({} matched). Pick the exact game folder, or use 'Verify / Repair Files' to download what's missing.",
-                    rep.missing_unrepaired, rep.verified_ok
-                ),
-                message_ar: format!(
-                    "هذا المجلد ينقصه {} ملفات من اللعبة ({} مطابقة). اختر مجلد اللعبة الصحيح، أو استخدم «فحص وإصلاح الملفات» لتحميل الملفات الناقصة.",
-                    rep.missing_unrepaired, rep.verified_ok
-                ),
-                verified: Some(rep),
-            },
-            Err(err) => ExistingFolderResult {
-                ok: false,
-                cancelled: false,
-                path: trimmed.to_owned(),
-                verified: None,
-                message_en: format!(
-                    "Could not verify the files in that folder ({err}). Make sure the drive is connected and no other program is locking the files, then try again."
-                ),
-                message_ar: "تعذر فحص الملفات داخل هذا المجلد. تأكد أن القرص متصل ولا يوجد برنامج آخر يستخدم الملفات، ثم حاول مجدداً.".to_owned(),
-            },
-        };
+                Ok(rep) => ExistingFolderResult {
+                    ok: false,
+                    cancelled: false,
+                    path: trimmed.to_owned(),
+                    message_en: format!(
+                        "This folder is missing {} expected game file(s) ({} matched). Pick the exact game folder, or use 'Verify / Repair Files' to download what's missing.",
+                        rep.missing_unrepaired, rep.verified_ok
+                    ),
+                    message_ar: format!(
+                        "هذا المجلد ينقصه {} ملفات من اللعبة ({} مطابقة). اختر مجلد اللعبة الصحيح، أو استخدم «فحص وإصلاح الملفات» لتحميل الملفات الناقصة.",
+                        rep.missing_unrepaired, rep.verified_ok
+                    ),
+                    verified: Some(rep),
+                },
+                Err(err) => ExistingFolderResult {
+                    ok: false,
+                    cancelled: false,
+                    path: trimmed.to_owned(),
+                    verified: None,
+                    message_en: format!(
+                        "Could not verify the files in that folder ({err}). Make sure the drive is connected and no other program is locking the files, then try again."
+                    ),
+                    message_ar: "تعذر فحص الملفات داخل هذا المجلد. تأكد أن القرص متصل ولا يوجد برنامج آخر يستخدم الملفات، ثم حاول مجدداً.".to_owned(),
+                },
+            };
+        }
+    }
+
+    if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return paused_existing_folder_result(trimmed);
     }
 
     // Offline fallback ONLY when manifest server is unreachable: save non-empty NTFS folder cleanly.
-    let _ = save_port_config(config_path, None, Some(trimmed));
+    if let Err(err) = save_port_config(config_path, None, Some(trimmed)) {
+        return config_save_error_result(trimmed, &err);
+    }
     ExistingFolderResult {
         ok: true,
         cancelled: false,
@@ -343,18 +405,34 @@ pub fn exe_directory() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub fn build_initial_wizard_state() -> InitialWizardState {
-    let config_path = default_port_config_path();
-    let mut detected_locale = detect_windows_locale();
-    let cfg_bytes = std::fs::read(&config_path)
-        .or_else(|_| std::fs::read(legacy_whiskey_config_path()));
-    if let Ok(bytes) = cfg_bytes {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(lang) = val.get("language").and_then(|v| v.as_str()) {
-                detected_locale = normalize_port_language(lang);
+pub fn resolve_initial_locale_and_game_dir(
+    config_path: &Path,
+    legacy_path: &Path,
+    os_locale: String,
+    fallback_game_dir: PathBuf,
+) -> (String, PathBuf) {
+    let mut detected_locale = os_locale;
+    let mut game_dir = fallback_game_dir;
+    if let Some(saved) = load_saved_port_config(config_path, legacy_path) {
+        detected_locale = saved.language;
+        if !saved.game_path.is_empty() {
+            let candidate = PathBuf::from(&saved.game_path);
+            if candidate.is_dir() {
+                game_dir = candidate;
             }
         }
     }
+    (detected_locale, game_dir)
+}
+
+pub fn build_initial_wizard_state() -> InitialWizardState {
+    let config_path = default_port_config_path();
+    let (detected_locale, initial_game_data_dir) = resolve_initial_locale_and_game_dir(
+        &config_path,
+        &legacy_whiskey_config_path(),
+        detect_windows_locale(),
+        default_game_data_dir(),
+    );
 
     let cached = collect_fingerprint()
         .ok()
@@ -371,7 +449,7 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
         default_port_repo: DEFAULT_PORT_REPO.to_owned(),
         default_port_dir: port_dir.to_string_lossy().into_owned(),
         is_port_installed,
-        default_game_data_dir: default_game_data_dir().to_string_lossy().into_owned(),
+        default_game_data_dir: initial_game_data_dir.to_string_lossy().into_owned(),
         // Section 8 Owner Fill-In: update default hosted manifest URL if using a custom R2/CDN hostname.
         default_manifest_url: "https://cdn.dukkangames.com/data/data-manifest.json".to_owned(),
         has_cached_activation: cached.is_some(),

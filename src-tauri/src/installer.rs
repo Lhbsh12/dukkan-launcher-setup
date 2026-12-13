@@ -27,10 +27,19 @@ pub const SETUP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PORT_RELEASE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/dukkan-port-release.pub");
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PortConfig {
     pub language: String,
     pub game_path: String,
+}
+
+impl Default for PortConfig {
+    fn default() -> Self {
+        Self {
+            language: "en".to_owned(),
+            game_path: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -127,20 +136,46 @@ pub fn detect_installed_port(install_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+pub fn load_saved_port_config(primary: &Path, legacy: &Path) -> Option<PortConfig> {
+    let primary_cfg = fs::read(primary)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PortConfig>(&bytes).ok());
+    let legacy_cfg = fs::read(legacy)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PortConfig>(&bytes).ok());
+
+    match (primary_cfg, legacy_cfg) {
+        (Some(mut cfg), Some(leg)) => {
+            cfg.language = normalize_port_language(&cfg.language);
+            if cfg.game_path.trim().is_empty() && !leg.game_path.trim().is_empty() {
+                cfg.game_path = leg.game_path.trim().to_owned();
+            } else {
+                cfg.game_path = cfg.game_path.trim().to_owned();
+            }
+            Some(cfg)
+        }
+        (Some(mut cfg), None) => {
+            cfg.language = normalize_port_language(&cfg.language);
+            cfg.game_path = cfg.game_path.trim().to_owned();
+            Some(cfg)
+        }
+        (None, Some(mut leg)) => {
+            leg.language = normalize_port_language(&leg.language);
+            leg.game_path = leg.game_path.trim().to_owned();
+            Some(leg)
+        }
+        (None, None) => None,
+    }
+}
+
 pub fn save_port_config(
     config_path: &Path,
     language: Option<&str>,
     game_path: Option<&str>,
 ) -> Result<PortConfig> {
     let mut current = match fs::read(config_path) {
-        Ok(bytes) => serde_json::from_slice::<PortConfig>(&bytes).unwrap_or(PortConfig {
-            language: "en".to_owned(),
-            game_path: String::new(),
-        }),
-        Err(_) => PortConfig {
-            language: "en".to_owned(),
-            game_path: String::new(),
-        },
+        Ok(bytes) => serde_json::from_slice::<PortConfig>(&bytes).unwrap_or_default(),
+        Err(_) => PortConfig::default(),
     };
     if let Some(lang) = language {
         current.language = normalize_port_language(lang);
@@ -189,6 +224,23 @@ pub fn verify_checksums_ed25519(
     Ok(())
 }
 
+pub fn verify_checksums_header(checksums_text: &str, repo: &str, tag: &str) -> Result<()> {
+    let first_line = checksums_text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    let header_ok = first_line
+        .strip_prefix("# Dukkan Port ")
+        .and_then(|rest| rest.rsplit_once(' '))
+        .is_some_and(|(hdr_repo, hdr_tag)| hdr_repo.eq_ignore_ascii_case(repo) && hdr_tag == tag);
+    ensure!(
+        header_ok,
+        "Release repository or tag does not match signed SHA256SUMS.txt header"
+    );
+    Ok(())
+}
+
 pub fn extract_checksum_for_asset(checksums_text: &str, filename: &str) -> Result<String> {
     for line in checksums_text.lines() {
         let trimmed = line.trim();
@@ -228,13 +280,40 @@ pub fn check_min_client_version(current: &str, min_required: &str) -> Result<Cli
     })
 }
 
-fn validate_asset_url(url_str: &str, allow_local_http: bool) -> Result<()> {
+pub fn validate_asset_url(
+    url_str: &str,
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+    allow_local_http: bool,
+) -> Result<()> {
     let parsed = reqwest::Url::parse(url_str).with_context(|| format!("Invalid asset URL: {url_str}"))?;
     let host = parsed.host_str().unwrap_or("");
-    let is_local = allow_local_http && parsed.scheme() == "http" && matches!(host, "127.0.0.1" | "localhost");
+    let is_local = allow_local_http
+        && parsed.scheme() == "http"
+        && matches!(host, "127.0.0.1" | "localhost");
+    if is_local {
+        return Ok(());
+    }
     ensure!(
-        parsed.scheme() == "https" || is_local,
+        parsed.scheme() == "https",
         "Refusing insecure non-HTTPS release download URL: {url_str}"
+    );
+    ensure!(
+        !repo.is_empty()
+            && !tag.is_empty()
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b)),
+        "Invalid release repository or tag: {repo} {tag}"
+    );
+    let pinned_ok = url_str
+        .strip_prefix("https://github.com/")
+        .and_then(|path| path.strip_suffix(&format!("/releases/download/{tag}/{asset_name}")))
+        .is_some_and(|owner_project| owner_project.eq_ignore_ascii_case(repo));
+    ensure!(
+        pinned_ok,
+        "Refusing unpinned release asset URL for {asset_name}: {url_str}"
     );
     Ok(())
 }
@@ -648,9 +727,27 @@ where
         .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME))
         .ok_or_else(|| anyhow!("Release {} missing {CHECKSUMS_SIG_NAME}", release.tag_name))?;
 
-    validate_asset_url(&sums_asset.browser_download_url, allow_local_http)?;
-    validate_asset_url(&sig_asset.browser_download_url, allow_local_http)?;
-    validate_asset_url(&zip_asset.browser_download_url, allow_local_http)?;
+    validate_asset_url(
+        &sums_asset.browser_download_url,
+        clean_repo,
+        &release.tag_name,
+        CHECKSUMS_NAME,
+        allow_local_http,
+    )?;
+    validate_asset_url(
+        &sig_asset.browser_download_url,
+        clean_repo,
+        &release.tag_name,
+        CHECKSUMS_SIG_NAME,
+        allow_local_http,
+    )?;
+    validate_asset_url(
+        &zip_asset.browser_download_url,
+        clean_repo,
+        &release.tag_name,
+        PORT_ASSET_NAME,
+        allow_local_http,
+    )?;
 
     on_progress(InstallProgress {
         stage: "verifying_signature".to_owned(),
@@ -677,6 +774,7 @@ where
 
     verify_checksums_ed25519(&sums_bytes, &sig_bytes, public_key)?;
     let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+    verify_checksums_header(sums_text, clean_repo, &release.tag_name)?;
     let expected_zip_sha = extract_checksum_for_asset(sums_text, PORT_ASSET_NAME)?;
 
     fs::create_dir_all(install_dir)?;
@@ -837,5 +935,55 @@ mod tests {
             extract_tag_from_github_redirect("Lhbsh12/dukkan-port", "https://github.com/Lhbsh12/دكّان"),
             None
         );
+    }
+
+    #[test]
+    fn verifies_signed_header_and_pins_remote_github_asset_urls() {
+        let valid = "# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.5\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dukkan-port-win64.zip\n";
+        verify_checksums_header(valid, "Lhbsh12/dukkan-port", "v0.1.1-dukkan.5").unwrap();
+        verify_checksums_header(&valid.replace('\n', "\r\n"), "lhbsh12/dukkan-port", "v0.1.1-dukkan.5").unwrap();
+        assert!(verify_checksums_header(valid, "Lhbsh12/dukkan-port", "v0.1.1-dukkan.6").is_err());
+        assert!(verify_checksums_header(valid, "other/repo", "v0.1.1-dukkan.5").is_err());
+
+        let pinned = "https://github.com/Lhbsh12/dukkan-port/releases/download/v0.1.1-dukkan.5/dukkan-port-win64.zip";
+        validate_asset_url(pinned, "Lhbsh12/dukkan-port", "v0.1.1-dukkan.5", PORT_ASSET_NAME, false).unwrap();
+        assert!(
+            validate_asset_url(
+                "https://evil.example.com/dukkan-port-win64.zip",
+                "Lhbsh12/dukkan-port",
+                "v0.1.1-dukkan.5",
+                PORT_ASSET_NAME,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_asset_url(
+                pinned,
+                "Lhbsh12/dukkan-port",
+                "v0.1.1-dukkan.6",
+                PORT_ASSET_NAME,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn load_saved_port_config_inherits_legacy_game_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("Port").join("config.json");
+        let legacy = dir.path().join("Whiskey").join("config.json");
+
+        save_port_config(&legacy, Some("ar"), Some(r"D:\Games\Legacy")).unwrap();
+        let from_legacy = load_saved_port_config(&primary, &legacy).unwrap();
+        assert_eq!(from_legacy.language, "ar");
+        assert_eq!(from_legacy.game_path, r"D:\Games\Legacy");
+
+        // Primary exists with empty gamePath -> still inherits legacy gamePath
+        save_port_config(&primary, Some("en"), Some("")).unwrap();
+        let merged = load_saved_port_config(&primary, &legacy).unwrap();
+        assert_eq!(merged.language, "en");
+        assert_eq!(merged.game_path, r"D:\Games\Legacy");
     }
 }
