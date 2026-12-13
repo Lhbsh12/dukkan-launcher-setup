@@ -6,8 +6,9 @@ pub mod preflight;
 pub mod telemetry;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
 
 use reqwest::Client;
@@ -17,13 +18,16 @@ use crate::{
     activation::{DEFAULT_API_BASE, default_activation_cache_path, load_cached_activation},
     fingerprint::collect_fingerprint,
     gamedownloader::{
-        MANIFEST_PUBLIC_KEY, OfflineBundleInfo, VerifyRepairReport, detect_offline_bundle,
+        DownloadProgressEvent, DownloaderConfig, MANIFEST_PUBLIC_KEY, OfflineBundleInfo,
+        VerifyRepairReport, detect_offline_bundle, fetch_verified_manifest_with_timeout,
+        verify_and_repair,
     },
     installer::{
         DEFAULT_PORT_REPO, SETUP_VERSION, default_game_data_dir, default_port_config_path,
         default_port_install_dir, detect_installed_port, legacy_whiskey_config_path,
-        normalize_port_language,
+        normalize_port_language, save_port_config,
     },
+    preflight::{FilesystemChecker, is_fat32_or_fat},
 };
 
 pub struct DownloaderRuntimeState {
@@ -126,10 +130,153 @@ pub struct ManifestPreview {
 #[serde(rename_all = "camelCase")]
 pub struct ExistingFolderResult {
     pub ok: bool,
+    pub cancelled: bool,
     pub path: String,
     pub verified: Option<VerifyRepairReport>,
     pub message_en: String,
     pub message_ar: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_existing_folder<F>(
+    client: &Client,
+    target_dir: &str,
+    manifest_url: Option<&str>,
+    public_key: &[u8; 32],
+    config_path: &Path,
+    fs_checker: &dyn FilesystemChecker,
+    cfg: &DownloaderConfig,
+    cancel_flag: Option<&AtomicBool>,
+    on_progress: F,
+) -> ExistingFolderResult
+where
+    F: FnMut(DownloadProgressEvent),
+{
+    let trimmed = target_dir.trim();
+    let path = PathBuf::from(trimmed);
+    if !path.is_dir() {
+        return ExistingFolderResult {
+            ok: false,
+            cancelled: false,
+            path: target_dir.to_owned(),
+            verified: None,
+            message_en: "That folder does not exist. Click 'Browse' and pick the folder with your game files.".to_owned(),
+            message_ar: "المجلد غير موجود. اضغط «اختيار» وحدد المجلد الذي يحتوي على ملفات اللعبة.".to_owned(),
+        };
+    }
+
+    let mut entries = match std::fs::read_dir(&path) {
+        Ok(it) => it,
+        Err(err) => {
+            return ExistingFolderResult {
+                ok: false,
+                cancelled: false,
+                path: target_dir.to_owned(),
+                verified: None,
+                message_en: format!(
+                    "Could not read that folder ({err}). Pick a normal folder you have permission to open."
+                ),
+                message_ar: "تعذر قراءة هذا المجلد. اختر مجلداً عادياً لديك صلاحية فتحه.".to_owned(),
+            };
+        }
+    };
+    if entries.next().is_none() {
+        return ExistingFolderResult {
+            ok: false,
+            cancelled: false,
+            path: target_dir.to_owned(),
+            verified: None,
+            message_en: "This folder is empty! Please pick the folder that already has your game files inside it.".to_owned(),
+            message_ar: "هذا المجلد فارغ! يرجى اختيار المجلد الذي يحتوي بالفعل على ملفات اللعبة.".to_owned(),
+        };
+    }
+
+    if let Ok(fs_name) = fs_checker.filesystem_name(&path)
+        && is_fat32_or_fat(&fs_name)
+    {
+        return ExistingFolderResult {
+            ok: false,
+            cancelled: false,
+            path: target_dir.to_owned(),
+            verified: None,
+            message_en: "This folder is on a FAT32 drive (4 GB file limit). Move your game folder to a normal NTFS drive (like C: or D:).".to_owned(),
+            message_ar: "هذا المجلد على قرص FAT32 ولا يدعم الملفات الكبيرة. انقل المجلد إلى قرص NTFS عادي (مثل C أو D).".to_owned(),
+        };
+    }
+
+    if let Some(url) = manifest_url.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(manifest) =
+            fetch_verified_manifest_with_timeout(client, url, public_key, Duration::from_secs(4)).await
+    {
+        return match verify_and_repair(
+            client,
+            &manifest,
+            public_key,
+            &path,
+            cfg,
+            false,
+            cancel_flag,
+            on_progress,
+        )
+        .await
+        {
+            Ok(rep) if rep.cancelled => ExistingFolderResult {
+                ok: false,
+                cancelled: true,
+                path: trimmed.to_owned(),
+                message_en: rep.message_en.clone(),
+                message_ar: rep.message_ar.clone(),
+                verified: Some(rep),
+            },
+            Ok(rep) if rep.ok => {
+                let _ = save_port_config(config_path, None, Some(trimmed));
+                ExistingFolderResult {
+                    ok: true,
+                    cancelled: false,
+                    path: trimmed.to_owned(),
+                    message_en: rep.message_en.clone(),
+                    message_ar: rep.message_ar.clone(),
+                    verified: Some(rep),
+                }
+            }
+            Ok(rep) => ExistingFolderResult {
+                ok: false,
+                cancelled: false,
+                path: trimmed.to_owned(),
+                message_en: format!(
+                    "This folder is missing {} expected game file(s) ({} matched). Pick the exact game folder, or use 'Verify / Repair Files' to download what's missing.",
+                    rep.missing_unrepaired, rep.verified_ok
+                ),
+                message_ar: format!(
+                    "هذا المجلد ينقصه {} ملفات من اللعبة ({} مطابقة). اختر مجلد اللعبة الصحيح، أو استخدم «فحص وإصلاح الملفات» لتحميل الملفات الناقصة.",
+                    rep.missing_unrepaired, rep.verified_ok
+                ),
+                verified: Some(rep),
+            },
+            Err(err) => ExistingFolderResult {
+                ok: false,
+                cancelled: false,
+                path: trimmed.to_owned(),
+                verified: None,
+                message_en: format!(
+                    "Could not verify the files in that folder ({err}). Make sure the drive is connected and no other program is locking the files, then try again."
+                ),
+                message_ar: "تعذر فحص الملفات داخل هذا المجلد. تأكد أن القرص متصل ولا يوجد برنامج آخر يستخدم الملفات، ثم حاول مجدداً.".to_owned(),
+            },
+        };
+    }
+
+    // Offline fallback ONLY when manifest server is unreachable: save non-empty NTFS folder cleanly.
+    let _ = save_port_config(config_path, None, Some(trimmed));
+    ExistingFolderResult {
+        ok: true,
+        cancelled: false,
+        path: trimmed.to_owned(),
+        verified: None,
+        message_en: "Game folder saved! You're ready to continue and launch Dukkan Port."
+            .to_owned(),
+        message_ar: "تم حفظ مجلد اللعبة بنجاح! يمكنك المتابعة وتشغيل دكّان بورت الآن.".to_owned(),
+    }
 }
 
 #[cfg(windows)]

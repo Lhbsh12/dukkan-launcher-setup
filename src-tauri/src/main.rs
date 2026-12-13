@@ -7,7 +7,7 @@ use dukkan_setup::{
     activation::{
         ActivationResult, DEFAULT_API_BASE, activate_code_with_api, default_activation_cache_path,
     },
-    build_initial_wizard_state,
+    build_initial_wizard_state, evaluate_existing_folder,
     fingerprint::collect_fingerprint,
     gamedownloader::{
         DownloadMode, DownloadOutcome, DownloaderConfig, MANIFEST_PUBLIC_KEY, VerifyRepairReport,
@@ -20,10 +20,7 @@ use dukkan_setup::{
         check_min_client_version, default_port_config_path, default_port_install_dir,
         detect_installed_port, install_verified_port, save_port_config,
     },
-    preflight::{
-        OsSystemProvider, PreflightReport, collect_os_gpu_summary, is_fat32_or_fat,
-        run_preflight_checks,
-    },
+    preflight::{OsSystemProvider, PreflightReport, collect_os_gpu_summary, run_preflight_checks},
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -271,102 +268,21 @@ async fn verify_existing_folder(
     manifest_url: Option<String>,
 ) -> Result<ExistingFolderResult, String> {
     state.cancel_flag.store(false, Ordering::SeqCst);
-    let path = PathBuf::from(target_dir.trim());
-    if !path.is_dir() {
-        return Ok(ExistingFolderResult {
-            ok: false,
-            path: target_dir,
-            verified: None,
-            message_en: "That folder does not exist. Click 'Browse' and pick the folder with your game files.".to_owned(),
-            message_ar: "المجلد غير موجود. اضغط «اختيار» وحدد المجلد الذي يحتوي على ملفات اللعبة.".to_owned(),
-        });
-    }
-    let has_any_entry = std::fs::read_dir(&path)
-        .ok()
-        .and_then(|mut it| it.next())
-        .is_some();
-    if !has_any_entry {
-        return Ok(ExistingFolderResult {
-            ok: false,
-            path: target_dir,
-            verified: None,
-            message_en: "This folder is empty! Please pick the folder that already has your game files inside it.".to_owned(),
-            message_ar: "هذا المجلد فارغ! يرجى اختيار المجلد الذي يحتوي بالفعل على ملفات اللعبة.".to_owned(),
-        });
-    }
-    if let Ok(fs_name) =
-        <OsSystemProvider as dukkan_setup::preflight::FilesystemChecker>::filesystem_name(
-            &OsSystemProvider,
-            &path,
-        )
-    {
-        if is_fat32_or_fat(&fs_name) {
-            return Ok(ExistingFolderResult {
-                ok: false,
-                path: target_dir,
-                verified: None,
-                message_en: "This folder is on a FAT32 drive (4 GB file limit). Move your game folder to a normal NTFS drive (like C: or D:).".to_owned(),
-                message_ar: "هذا المجلد على قرص FAT32 ولا يدعم الملفات الكبيرة. انقل المجلد إلى قرص NTFS عادي (مثل C أو D).".to_owned(),
-            });
-        }
-    }
-
-    if let Some(url) = manifest_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(manifest) =
-            fetch_verified_manifest_with_timeout(&state.client, url, MANIFEST_PUBLIC_KEY, Duration::from_secs(4)).await
-        {
-            let app_clone = app.clone();
-            if let Ok(rep) = verify_and_repair(
-                &state.client,
-                &manifest,
-                MANIFEST_PUBLIC_KEY,
-                &path,
-                &DownloaderConfig::default(),
-                false,
-                Some(&state.cancel_flag),
-                move |evt| {
-                    let _ = app_clone.emit("game-download-progress", evt);
-                },
-            )
-            .await
-            {
-                if rep.ok {
-                    let _ = save_port_config(&default_port_config_path(), None, Some(target_dir.trim()));
-                    return Ok(ExistingFolderResult {
-                        ok: true,
-                        path: target_dir,
-                        message_en: rep.message_en.clone(),
-                        message_ar: rep.message_ar.clone(),
-                        verified: Some(rep),
-                    });
-                }
-                return Ok(ExistingFolderResult {
-                    ok: false,
-                    path: target_dir,
-                    message_en: format!(
-                        "This folder is missing {} expected game file(s) ({} matched). Pick the exact game folder, or use 'Verify / Repair Files' to download what's missing.",
-                        rep.missing_unrepaired, rep.verified_ok
-                    ),
-                    message_ar: format!(
-                        "هذا المجلد ينقصه {} ملفات من اللعبة ({} مطابقة). اختر مجلد اللعبة الصحيح، أو استخدم «فحص وإصلاح الملفات» لتحميل الملفات الناقصة.",
-                        rep.missing_unrepaired, rep.verified_ok
-                    ),
-                    verified: Some(rep),
-                });
-            }
-        }
-    }
-
-    // Offline fallback when manifest server is unreachable: save non-empty NTFS folder cleanly.
-    let _ = save_port_config(&default_port_config_path(), None, Some(target_dir.trim()));
-    Ok(ExistingFolderResult {
-        ok: true,
-        path: target_dir,
-        verified: None,
-        message_en: "Game folder saved! You're ready to continue and launch Dukkan Port."
-            .to_owned(),
-        message_ar: "تم حفظ مجلد اللعبة بنجاح! يمكنك المتابعة وتشغيل دكّان بورت الآن.".to_owned(),
-    })
+    let app_clone = app.clone();
+    Ok(evaluate_existing_folder(
+        &state.client,
+        &target_dir,
+        manifest_url.as_deref(),
+        MANIFEST_PUBLIC_KEY,
+        &default_port_config_path(),
+        &OsSystemProvider,
+        &DownloaderConfig::default(),
+        Some(&state.cancel_flag),
+        move |evt| {
+            let _ = app_clone.emit("game-download-progress", evt);
+        },
+    )
+    .await)
 }
 
 #[tauri::command]

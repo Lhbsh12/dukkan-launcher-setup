@@ -176,6 +176,7 @@ pub struct DownloadOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct VerifyRepairReport {
     pub ok: bool,
+    pub cancelled: bool,
     pub verified_ok: usize,
     pub repaired: usize,
     pub fetched_deferred: usize,
@@ -1595,14 +1596,23 @@ where
     F: FnMut(DownloadProgressEvent),
 {
     verify_manifest_v2(manifest, public_key)?;
-    fs::create_dir_all(target_dir)?;
+    if refetch_missing {
+        fs::create_dir_all(target_dir)?;
+    }
 
-    let mut journal = load_or_init_journal(manifest, target_dir, cfg.chunk_size)?;
+    // Read-only verification must never create/modify files in target_dir or double-hash via journal init.
+    let mut journal = if refetch_missing {
+        Some(load_or_init_journal(manifest, target_dir, cfg.chunk_size)?)
+    } else {
+        None
+    };
     let mut pool = HostHealthPool::new(cfg.breaker_threshold, cfg.breaker_cooldown);
     let mut verified_ok = 0usize;
     let mut repaired = 0usize;
     let mut fetched_deferred = 0usize;
     let mut missing_unrepaired = 0usize;
+    let mut cancelled = false;
+    let mut files_checked = 0usize;
     let mut quarantined_files = Vec::new();
     let mut bytes_transferred = 0u64;
     let mut mirror_switches = 0u32;
@@ -1613,7 +1623,7 @@ where
     let mut scanned_bytes = 0u64;
     for (idx, mf) in manifest.files.iter().enumerate() {
         if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
-            missing_unrepaired += total_files.saturating_sub(idx);
+            cancelled = true;
             break;
         }
         on_progress(DownloadProgressEvent {
@@ -1626,8 +1636,8 @@ where
             stage: "verifying".to_owned(),
         });
         let was_deferred = journal
-            .files
-            .get(&mf.path)
+            .as_ref()
+            .and_then(|j| j.files.get(&mf.path))
             .is_some_and(|e| e.status == FileJournalStatus::Deferred);
         let dest = safe_join(target_dir, &mf.path)?;
 
@@ -1638,7 +1648,7 @@ where
             let sha = sha256_file_hex(&dest)?;
             if meta.len() == mf.size && sha == mf.sha256 {
                 verified_ok += 1;
-                if let Some(entry) = journal.files.get_mut(&mf.path) {
+                if let Some(entry) = journal.as_mut().and_then(|j| j.files.get_mut(&mf.path)) {
                     entry.status = FileJournalStatus::Verified;
                     entry.bytes_committed = mf.size;
                 }
@@ -1647,7 +1657,7 @@ where
                 quarantined_files.push(q.to_string_lossy().into_owned());
                 was_corrupt = true;
                 needs_fetch = true;
-                if let Some(entry) = journal.files.get_mut(&mf.path) {
+                if let Some(entry) = journal.as_mut().and_then(|j| j.files.get_mut(&mf.path)) {
                     entry.status = FileJournalStatus::Quarantined;
                     entry.completed_chunks.clear();
                     entry.chunk_progress.clear();
@@ -1663,14 +1673,14 @@ where
         }
 
         if needs_fetch {
-            if refetch_missing {
+            if let Some(j) = journal.as_mut() {
                 let res = download_single_file_resumable(
                     client,
                     mf,
                     target_dir,
                     cfg,
                     &mut pool,
-                    &mut journal,
+                    j,
                     cancel_flag,
                     idx,
                     total_files,
@@ -1693,6 +1703,10 @@ where
                             repaired += 1;
                         }
                     }
+                    Err(ChunkTransferError::Aborted) => {
+                        cancelled = true;
+                        break;
+                    }
                     Err(_) => {
                         missing_unrepaired += 1;
                     }
@@ -1701,22 +1715,28 @@ where
                 missing_unrepaired += 1;
             }
         }
+        files_checked = idx + 1;
         scanned_bytes = scanned_bytes.saturating_add(mf.size);
     }
 
     on_progress(DownloadProgressEvent {
         current_file: String::new(),
-        files_done: total_files,
+        files_done: if cancelled { files_checked } else { total_files },
         files_total: total_files,
         bytes_done: scanned_bytes.min(manifest.total_bytes),
         total_bytes: manifest.total_bytes,
         active_host: sanitize_host_label(&last_host),
-        stage: "done".to_owned(),
+        stage: if cancelled { "paused" } else { "done" }.to_owned(),
     });
 
-    save_journal(target_dir, &mut journal)?;
-    let ok = missing_unrepaired == 0;
-    let verify_result = if !ok {
+    if let Some(ref mut j) = journal {
+        save_journal(target_dir, j)?;
+    }
+
+    let ok = !cancelled && missing_unrepaired == 0;
+    let verify_result = if cancelled {
+        "cancelled".to_owned()
+    } else if !ok {
         "failed".to_owned()
     } else if !refetch_missing && bytes_transferred == 0 {
         "manual".to_owned()
@@ -1726,7 +1746,9 @@ where
         "ok".to_owned()
     };
 
-    if let Some(api_base) = &cfg.api_base {
+    if !cancelled
+        && let Some(api_base) = &cfg.api_base
+    {
         let _ = send_telemetry(
             client,
             api_base,
@@ -1746,8 +1768,37 @@ where
         .await;
     }
 
+    let (message_en, message_ar) = if cancelled {
+        if refetch_missing {
+            (
+                "Verification / repair paused cleanly. Click 'Verify / Repair Files' anytime to continue.".to_owned(),
+                "تم إيقاف الفحص والإصلاح مؤقتاً. يمكنك الضغط على «فحص وإصلاح الملفات» للمتابعة في أي وقت.".to_owned(),
+            )
+        } else {
+            (
+                "Folder check paused cleanly. Click 'Use This Folder' again when you're ready.".to_owned(),
+                "تم إيقاف فحص المجلد مؤقتاً. اضغط «اعتماد هذا المجلد» مجدداً عندما تكون جاهزاً.".to_owned(),
+            )
+        }
+    } else if ok {
+        (
+            format!(
+                "Verification complete: {verified_ok} valid, {repaired} repaired, {fetched_deferred} deferred files fetched."
+            ),
+            format!(
+                "اكتمل الفحص والإصلاح: {verified_ok} سليم، {repaired} تم إصلاحه، {fetched_deferred} ملف إضافي تم إكماله."
+            ),
+        )
+    } else {
+        (
+            format!("{missing_unrepaired} file(s) still missing or damaged."),
+            format!("لا يزال هناك {missing_unrepaired} ملفات ناقصة أو تالفة."),
+        )
+    };
+
     Ok(VerifyRepairReport {
         ok,
+        cancelled,
         verified_ok,
         repaired,
         fetched_deferred,
@@ -1757,20 +1808,8 @@ where
         mirror_switches,
         retry_count,
         host_used: sanitize_host_label(&last_host),
-        message_en: if ok {
-            format!(
-                "Verification complete: {verified_ok} valid, {repaired} repaired, {fetched_deferred} deferred files fetched."
-            )
-        } else {
-            format!("{missing_unrepaired} file(s) still missing or damaged.")
-        },
-        message_ar: if ok {
-            format!(
-                "اكتمل الفحص والإصلاح: {verified_ok} سليم، {repaired} تم إصلاحه، {fetched_deferred} ملف إضافي تم إكماله."
-            )
-        } else {
-            format!("لا يزال هناك {missing_unrepaired} ملفات ناقصة أو تالفة.")
-        },
+        message_en,
+        message_ar,
     })
 }
 
@@ -1876,6 +1915,8 @@ where
     let mut journal = load_or_init_journal(&manifest, target_dir, cfg.chunk_size)?;
     let mut verified_ok = 0usize;
     let mut missing_unrepaired = 0usize;
+    let mut cancelled = false;
+    let mut files_processed = 0usize;
     let mut quarantined_files = Vec::new();
     let mut bytes_transferred = 0u64;
     let mut processed_bytes = 0u64;
@@ -1883,7 +1924,7 @@ where
 
     for (idx, mf) in manifest.files.iter().enumerate() {
         if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
-            missing_unrepaired += total_files.saturating_sub(idx);
+            cancelled = true;
             break;
         }
         on_progress(DownloadProgressEvent {
@@ -1899,6 +1940,7 @@ where
         let dst = safe_join(target_dir, &mf.path)?;
         if !src.is_file() {
             missing_unrepaired += 1;
+            files_processed = idx + 1;
             processed_bytes = processed_bytes.saturating_add(mf.size);
             continue;
         }
@@ -1913,8 +1955,13 @@ where
                 quarantined_files.push(qdst.to_string_lossy().into_owned());
             }
             missing_unrepaired += 1;
+            files_processed = idx + 1;
             processed_bytes = processed_bytes.saturating_add(mf.size);
             continue;
+        }
+        if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+            cancelled = true;
+            break;
         }
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
@@ -1929,6 +1976,7 @@ where
         }
         fs::rename(&tmp_dst, &dst)?;
         verified_ok += 1;
+        files_processed = idx + 1;
         bytes_transferred = bytes_transferred.saturating_add(mf.size);
         processed_bytes = processed_bytes.saturating_add(mf.size);
         if let Some(entry) = journal.files.get_mut(&mf.path) {
@@ -1939,18 +1987,39 @@ where
 
     on_progress(DownloadProgressEvent {
         current_file: String::new(),
-        files_done: total_files,
+        files_done: if cancelled { files_processed } else { total_files },
         files_total: total_files,
         bytes_done: processed_bytes.min(manifest.total_bytes),
         total_bytes: manifest.total_bytes,
         active_host: "offline-bundle".to_owned(),
-        stage: "done".to_owned(),
+        stage: if cancelled { "paused" } else { "done" }.to_owned(),
     });
 
     save_journal(target_dir, &mut journal)?;
-    let ok = missing_unrepaired == 0;
+    let ok = !cancelled && missing_unrepaired == 0;
+    let (message_en, message_ar) = if cancelled {
+        (
+            format!(
+                "Offline import paused cleanly ({verified_ok} file(s) already imported). Click Import again anytime to continue."
+            ),
+            format!(
+                "تم إيقاف استيراد الحزمة مؤقتاً (تم استيراد {verified_ok} ملفات). اضغط استيراد مجدداً للمتابعة في أي وقت."
+            ),
+        )
+    } else if ok {
+        (
+            format!("Imported and verified {verified_ok} offline bundle files."),
+            format!("تم استيراد والتحقق من {verified_ok} ملفات من الحزمة المدمجة بنجاح."),
+        )
+    } else {
+        (
+            format!("Imported {verified_ok} files; {missing_unrepaired} missing or damaged."),
+            format!("تم استيراد {verified_ok} ملفات، وتبقى {missing_unrepaired} ملفات تالفة أو ناقصة."),
+        )
+    };
     Ok(VerifyRepairReport {
         ok,
+        cancelled,
         verified_ok,
         repaired: 0,
         fetched_deferred: 0,
@@ -1960,16 +2029,8 @@ where
         mirror_switches: 0,
         retry_count: 0,
         host_used: "offline-bundle".to_owned(),
-        message_en: if ok {
-            format!("Imported and verified {verified_ok} offline bundle files.")
-        } else {
-            format!("Imported {verified_ok} files; {missing_unrepaired} missing or damaged.")
-        },
-        message_ar: if ok {
-            format!("تم استيراد والتحقق من {verified_ok} ملفات من الحزمة المدمجة بنجاح.")
-        } else {
-            format!("تم استيراد {verified_ok} ملفات، وتبقى {missing_unrepaired} ملفات تالفة أو ناقصة.")
-        },
+        message_en,
+        message_ar,
     })
 }
 

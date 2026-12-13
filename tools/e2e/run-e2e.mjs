@@ -489,7 +489,8 @@ async function main() {
     assert.equal(manualRep.ok, true);
     assert.equal(manualRep.verifiedOk, 3);
     assert.equal(manualRep.bytesTransferred, 0);
-    console.log('[E2E] 11. Manual existing folder verified cleanly with 0 network bytes');
+    assert.equal(existsSync(join(versionDataDir, 'download-state.json')), false, 'Read-only verify must not write download-state.json');
+    console.log('[E2E] 11. Manual existing folder verified cleanly with 0 network bytes and zero disk writes');
 
     // D5: Corrupt file -> Repair mode quarantines & refetches clean file
     primaryOutage = false;

@@ -21,6 +21,8 @@ pub const DEFAULT_PORT_REPO: &str = "Lhbsh12/dukkan-port";
 pub const PORT_ASSET_NAME: &str = "dukkan-port-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
+pub const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024; // 1 MB
+pub const MAX_SIGNATURE_BYTES: usize = 64 * 1024; // 64 KB
 pub const SETUP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PORT_RELEASE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/dukkan-port-release.pub");
 
@@ -476,6 +478,44 @@ pub fn create_windows_shortcuts(_launcher_exe: &Path) -> Result<Vec<String>> {
     Ok(Vec::new())
 }
 
+async fn fetch_bounded_bytes(
+    client: &Client,
+    url: &str,
+    max_bytes: usize,
+    timeout: Duration,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let resp = client
+        .get(url)
+        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+        .timeout(timeout)
+        .send()
+        .await
+        .with_context(|| format!("Fetching {label} from {url}"))?
+        .error_for_status()
+        .with_context(|| format!("{label} endpoint returned HTTP error"))?;
+    if let Some(len) = resp.content_length() {
+        ensure!(
+            len <= max_bytes as u64,
+            "{label} exceeds maximum allowed size ({len} bytes > {max_bytes} bytes)"
+        );
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = tokio::time::timeout(timeout, stream.next())
+        .await
+        .map_err(|_| anyhow!("Timed out reading {label} from {url}"))?
+    {
+        let chunk = chunk_res.with_context(|| format!("Reading {label} chunk"))?;
+        ensure!(
+            buf.len().saturating_add(chunk.len()) <= max_bytes,
+            "{label} exceeded maximum allowed size ({max_bytes} bytes)"
+        );
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 pub fn extract_tag_from_github_redirect(repo: &str, final_url: &str) -> Option<String> {
     let prefix = format!("https://github.com/{repo}/releases/tag/");
     let lower_url = final_url.to_ascii_lowercase();
@@ -483,9 +523,9 @@ pub fn extract_tag_from_github_redirect(repo: &str, final_url: &str) -> Option<S
     if !lower_url.starts_with(&lower_prefix) {
         return None;
     }
-    let rest = &final_url[prefix.len()..];
+    let rest = final_url.get(prefix.len()..)?;
     let tag = rest.split(['/', '?', '#']).next()?.trim();
-    if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)) {
+    if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b)) {
         Some(tag.to_owned())
     } else {
         None
@@ -618,24 +658,22 @@ where
         total_bytes: 0,
     });
 
-    let sums_bytes = client
-        .get(&sums_asset.browser_download_url)
-        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    let sig_bytes = client
-        .get(&sig_asset.browser_download_url)
-        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let sums_bytes = fetch_bounded_bytes(
+        client,
+        &sums_asset.browser_download_url,
+        MAX_CHECKSUMS_BYTES,
+        Duration::from_secs(15),
+        CHECKSUMS_NAME,
+    )
+    .await?;
+    let sig_bytes = fetch_bounded_bytes(
+        client,
+        &sig_asset.browser_download_url,
+        MAX_SIGNATURE_BYTES,
+        Duration::from_secs(15),
+        CHECKSUMS_SIG_NAME,
+    )
+    .await?;
 
     verify_checksums_ed25519(&sums_bytes, &sig_bytes, public_key)?;
     let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
@@ -783,8 +821,20 @@ mod tests {
         assert_eq!(
             extract_tag_from_github_redirect(
                 "Lhbsh12/dukkan-port",
+                "https://github.com/Lhbsh12/dukkan-port/releases/tag/v0.1.1_dukkan.5"
+            )
+            .as_deref(),
+            Some("v0.1.1_dukkan.5")
+        );
+        assert_eq!(
+            extract_tag_from_github_redirect(
+                "Lhbsh12/dukkan-port",
                 "https://github.com/evil/repo/releases/tag/v9.9.9"
             ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_github_redirect("Lhbsh12/dukkan-port", "https://github.com/Lhbsh12/دكّان"),
             None
         );
     }

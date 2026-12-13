@@ -148,7 +148,25 @@
     }
   }
 
-  function setBusy(isBusy) {
+  const BUSY_LOCKED_CONTROLS = [
+    '#btn-install-port',
+    '#btn-browse-port',
+    '#port-install-dir',
+    '#btn-start-full',
+    '#btn-start-critical',
+    '#btn-repair-data',
+    '#btn-import-offline-detected',
+    '#btn-import-offline-browse',
+    '#btn-use-existing',
+    '#btn-browse-existing',
+    '#btn-check-manifest',
+    '#btn-export-checklist',
+    '#btn-data-continue-inline',
+    '#existing-folder-input',
+    '#manifest-url-input'
+  ].join(', ');
+
+  function setBusy(isBusy, { cancellable = false } = {}) {
     state.busy = Boolean(isBusy);
     document.querySelectorAll('[data-prev], [data-next]').forEach((btn) => {
       if (state.busy) {
@@ -164,6 +182,35 @@
         else btn.disabled = restoreDisabled;
       }
     });
+    document.querySelectorAll(BUSY_LOCKED_CONTROLS).forEach((el) => {
+      el.disabled = state.busy;
+    });
+    const btnPause = document.getElementById('btn-pause-download');
+    if (btnPause) {
+      btnPause.disabled = !(state.busy && cancellable);
+    }
+  }
+
+  function startDataProgress(labelKey) {
+    setProgress('data-progress-bar', null);
+    const labelEl = document.getElementById('data-progress-label');
+    const pctEl = document.getElementById('data-progress-pct');
+    if (labelEl) labelEl.textContent = t(labelKey);
+    if (pctEl) pctEl.textContent = '…';
+  }
+
+  function finalizeDataProgress(completed) {
+    const labelEl = document.getElementById('data-progress-label');
+    const pctEl = document.getElementById('data-progress-pct');
+    if (completed) {
+      setProgress('data-progress-bar', 100);
+      if (pctEl) pctEl.textContent = '100%';
+      if (labelEl) labelEl.textContent = t('downloadDone');
+    } else {
+      setProgress('data-progress-bar', 0);
+      if (pctEl) pctEl.textContent = '0%';
+      if (labelEl) labelEl.textContent = t('readyLabel');
+    }
   }
 
   async function goToStep(step) {
@@ -496,8 +543,7 @@
   });
 
   document.getElementById('btn-install-port').addEventListener('click', async () => {
-    const btn = document.getElementById('btn-install-port');
-    btn.disabled = true;
+    if (state.busy) return;
     setBusy(true);
     const installDir = document.getElementById('port-install-dir').value.trim();
     state.portDir = installDir;
@@ -525,11 +571,11 @@
       document.getElementById('port-progress-pct').textContent = '100%';
     } catch (err) {
       setProgress('port-progress-bar', 0);
+      document.getElementById('port-progress-stage').textContent = t('readyLabel');
       document.getElementById('port-progress-pct').textContent = '0%';
       setStatus('port-status', 'port-status-text', String(err), 'error');
     } finally {
       setBusy(false);
-      btn.disabled = false;
       if (state.portInstalled) {
         document.getElementById('btn-s4-next').focus();
       }
@@ -537,8 +583,10 @@
   });
 
   document.getElementById('btn-check-manifest').addEventListener('click', async () => {
+    if (state.busy) return;
     const url = document.getElementById('manifest-url-input').value.trim();
     const out = document.getElementById('manifest-summary');
+    setBusy(true);
     try {
       const info = await invoke('fetch_manifest_info', { manifestUrl: url });
       const gb = (info.totalBytes / 1024 ** 3).toFixed(2);
@@ -550,6 +598,8 @@
       });
     } catch (err) {
       out.textContent = String(err);
+    } finally {
+      setBusy(false);
     }
   });
 
@@ -557,11 +607,15 @@
     if (state.dataReady) goToStep(6);
   });
 
-  function showDataOutcome(ok, msg, { offerHelp = false } = {}) {
-    setStatus('data-status', 'data-status-text', msg, ok ? 'ok' : 'error');
+  function showDataOutcome(ok, msg, { offerHelp = false, infoOnly = false } = {}) {
+    const kind = ok ? 'ok' : infoOnly ? 'info' : 'error';
+    setStatus('data-status', 'data-status-text', msg, kind);
     const inlineNext = document.getElementById('btn-data-continue-inline');
     const waBtn = document.getElementById('btn-data-whatsapp');
-    if (inlineNext) inlineNext.hidden = !ok;
+    if (inlineNext) {
+      inlineNext.hidden = !ok;
+      if (ok) inlineNext.disabled = false;
+    }
     if (waBtn) waBtn.hidden = ok || !offerHelp;
     if (ok) {
       state.dataReady = true;
@@ -571,16 +625,12 @@
   }
 
   async function runDownload(mode) {
+    if (state.busy) return;
     const url = document.getElementById('manifest-url-input').value.trim();
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
     const btnFull = document.getElementById('btn-start-full');
-    const btnCrit = document.getElementById('btn-start-critical');
-    const btnPause = document.getElementById('btn-pause-download');
-    btnFull.disabled = true;
-    btnCrit.disabled = true;
-    btnPause.disabled = false;
-    setBusy(true);
-    setProgress('data-progress-bar', null);
+    setBusy(true, { cancellable: true });
+    startDataProgress('startingDownload');
     try {
       const out = await invoke('start_game_download', {
         manifestUrl: url,
@@ -590,7 +640,8 @@
       });
       const msg = state.lang === 'ar' ? out.messageAr : out.messageEn;
       const ok = out.status === 'completed' || out.status === 'selective_completed';
-      if (out.status === 'paused_aborted' || out.status === 'paused_disk_full') {
+      const pausedByUser = out.status === 'paused_aborted';
+      if (pausedByUser || out.status === 'paused_disk_full') {
         state.downloadPaused = true;
         btnFull.textContent = t('btnResumeDownload');
       } else if (ok) {
@@ -603,21 +654,19 @@
       }
       if (ok) {
         syncGameDirInputs(targetDir);
-        setProgress('data-progress-bar', 100);
-        document.getElementById('data-progress-pct').textContent = '100%';
-        document.getElementById('data-progress-label').textContent = t('downloadDone');
       }
-      showDataOutcome(ok, msg, { offerHelp: !ok && out.status !== 'paused_aborted' });
+      finalizeDataProgress(ok);
+      showDataOutcome(ok, msg, {
+        offerHelp: !ok && !pausedByUser,
+        infoOnly: pausedByUser
+      });
     } catch (err) {
       const adv = document.getElementById('advanced-download-tools');
       if (adv) adv.open = true;
-      setProgress('data-progress-bar', 0);
+      finalizeDataProgress(false);
       showDataOutcome(false, String(err), { offerHelp: true });
     } finally {
       setBusy(false);
-      btnFull.disabled = false;
-      btnCrit.disabled = false;
-      btnPause.disabled = true;
     }
   }
 
@@ -626,12 +675,11 @@
   document.getElementById('btn-pause-download').addEventListener('click', () => invoke('cancel_game_download'));
 
   document.getElementById('btn-repair-data').addEventListener('click', async () => {
+    if (state.busy) return;
     const url = document.getElementById('manifest-url-input').value.trim();
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
-    const btnPause = document.getElementById('btn-pause-download');
-    btnPause.disabled = false;
-    setBusy(true);
-    setProgress('data-progress-bar', null);
+    setBusy(true, { cancellable: true });
+    startDataProgress('checkingFolder');
     try {
       const rep = await invoke('verify_or_repair_data', {
         manifestUrl: url,
@@ -639,55 +687,70 @@
         refetchMissing: true,
         apiBase: null
       });
+      const cancelled = Boolean(rep.cancelled);
       if (rep.ok) syncGameDirInputs(targetDir);
-      showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, { offerHelp: !rep.ok });
+      finalizeDataProgress(Boolean(rep.ok));
+      showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, {
+        offerHelp: !rep.ok && !cancelled,
+        infoOnly: cancelled
+      });
     } catch (err) {
+      finalizeDataProgress(false);
       showDataOutcome(false, String(err), { offerHelp: true });
     } finally {
       setBusy(false);
-      btnPause.disabled = true;
     }
   });
 
   document.getElementById('btn-export-checklist').addEventListener('click', async () => {
+    if (state.busy) return;
     const destPath = await dialog.save({ defaultPath: 'dukkan-file-checklist.txt' });
-    if (!destPath) return;
+    if (!destPath || state.busy) return;
+    setBusy(true);
     try {
       const url = document.getElementById('manifest-url-input').value.trim();
       const saved = await invoke('export_checklist', { manifestUrl: url, destPath });
       setStatus('data-status', 'data-status-text', saved, 'ok');
     } catch (err) {
       setStatus('data-status', 'data-status-text', String(err), 'error');
+    } finally {
+      setBusy(false);
     }
   });
 
   async function importOffline(bundleDir) {
+    if (state.busy) return;
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
-    const btnPause = document.getElementById('btn-pause-download');
-    btnPause.disabled = false;
-    setBusy(true);
-    setProgress('data-progress-bar', null);
+    setBusy(true, { cancellable: true });
+    startDataProgress('startingImport');
     try {
       const rep = await invoke('import_offline_package', { bundleDir, targetDir });
+      const cancelled = Boolean(rep.cancelled);
       if (rep.ok) syncGameDirInputs(targetDir);
-      showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, { offerHelp: !rep.ok });
+      finalizeDataProgress(Boolean(rep.ok));
+      showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, {
+        offerHelp: !rep.ok && !cancelled,
+        infoOnly: cancelled
+      });
     } catch (err) {
+      finalizeDataProgress(false);
       showDataOutcome(false, String(err), { offerHelp: true });
     } finally {
       setBusy(false);
-      btnPause.disabled = true;
     }
   }
 
   document.getElementById('btn-import-offline-detected').addEventListener('click', () => {
-    if (state.offlineBundle?.bundleDir) importOffline(state.offlineBundle.bundleDir);
+    if (!state.busy && state.offlineBundle?.bundleDir) importOffline(state.offlineBundle.bundleDir);
   });
   document.getElementById('btn-import-offline-browse').addEventListener('click', async () => {
+    if (state.busy) return;
     const picked = await pickDirectory();
-    if (picked) importOffline(picked);
+    if (picked && !state.busy) importOffline(picked);
   });
 
   document.getElementById('btn-browse-existing').addEventListener('click', async () => {
+    if (state.busy) return;
     const picked = await pickDirectory();
     if (picked) {
       document.getElementById('existing-folder-input').value = picked;
@@ -695,26 +758,37 @@
   });
 
   document.getElementById('btn-use-existing').addEventListener('click', async () => {
+    if (state.busy) return;
     const targetDir = document.getElementById('existing-folder-input').value.trim();
     const manifestUrl = document.getElementById('manifest-url-input').value.trim();
-    const btn = document.getElementById('btn-use-existing');
-    const btnPause = document.getElementById('btn-pause-download');
-    btn.disabled = true;
-    btnPause.disabled = false;
-    setBusy(true);
+    setBusy(true, { cancellable: true });
+    startDataProgress('checkingFolder');
     try {
       const res = await invoke('verify_existing_folder', {
         targetDir,
         manifestUrl: manifestUrl || null
       });
-      if (res.ok) syncGameDirInputs(res.path);
-      showDataOutcome(res.ok, state.lang === 'ar' ? res.messageAr : res.messageEn, { offerHelp: !res.ok });
+      const cancelled = Boolean(res.cancelled);
+      if (res.ok) {
+        syncGameDirInputs(res.path);
+        finalizeDataProgress(Boolean(res.verified));
+      } else {
+        finalizeDataProgress(false);
+        if (!cancelled && res.verified?.verifiedOk > 0) {
+          syncGameDirInputs(res.path);
+          const adv = document.getElementById('advanced-download-tools');
+          if (adv) adv.open = true;
+        }
+      }
+      showDataOutcome(res.ok, state.lang === 'ar' ? res.messageAr : res.messageEn, {
+        offerHelp: !res.ok && !cancelled,
+        infoOnly: cancelled
+      });
     } catch (err) {
+      finalizeDataProgress(false);
       showDataOutcome(false, String(err), { offerHelp: true });
     } finally {
       setBusy(false);
-      btn.disabled = false;
-      btnPause.disabled = true;
     }
   });
 
@@ -741,6 +815,7 @@
   });
 
   listen('port-install-progress', (evt) => {
+    if (!state.busy) return;
     const p = evt.payload;
     if (!p) return;
     document.getElementById('port-progress-stage').textContent = translatePortStage(p.stage);
@@ -758,8 +833,13 @@
   });
 
   listen('game-download-progress', (evt) => {
+    if (!state.busy) return;
     const p = evt.payload;
     if (!p) return;
+    if (p.stage === 'paused') {
+      document.getElementById('data-progress-label').textContent = t('pausedLabel');
+      return;
+    }
     if (p.totalBytes > 0) {
       const pct = Math.min(100, Math.round((p.bytesDone / p.totalBytes) * 100));
       setProgress('data-progress-bar', pct);

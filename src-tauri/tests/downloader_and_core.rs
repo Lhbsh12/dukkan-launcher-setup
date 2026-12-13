@@ -13,13 +13,16 @@ use std::{
 use anyhow::Result;
 use dukkan_setup::{
     activation::activate_code_with_api,
+    evaluate_existing_folder,
     gamedownloader::{
         DownloadMode, DownloaderConfig, GameManifestV2, MANIFEST_PUBLIC_KEY, ManifestFile,
         ManifestMirror, compute_roots_hash, detect_offline_bundle, download_game_data,
         export_file_checklist, fetch_verified_manifest_with_timeout, import_offline_bundle,
         import_offline_bundle_with_progress, parse_and_verify_manifest, verify_and_repair,
     },
-    installer::{PORT_RELEASE_PUBLIC_KEY, install_verified_port},
+    installer::{
+        MAX_CHECKSUMS_BYTES, MAX_SIGNATURE_BYTES, PORT_RELEASE_PUBLIC_KEY, install_verified_port,
+    },
     preflight::{DiskSpaceProvider, FilesystemChecker},
     telemetry::{TelemetryReport, send_telemetry},
 };
@@ -1181,14 +1184,40 @@ async fn read_only_verify_never_mutates_files_reports_missing_and_emits_progress
     .unwrap();
 
     assert!(!rep.ok, "Mismatched folder must NOT report ok=true");
+    assert!(!rep.cancelled);
     assert_eq!(rep.missing_unrepaired, 1);
     assert!(rep.quarantined_files.is_empty(), "Read-only verify must NOT quarantine user files");
+    assert!(
+        !dest.path().join("download-state.json").exists(),
+        "Read-only verify must NOT write download-state.json into user folder"
+    );
+    assert!(
+        !dest.path().join(".quarantine").exists(),
+        "Read-only verify must NOT create .quarantine in user folder"
+    );
     assert_eq!(
         fs::read(&existing).unwrap(),
         b"USER-OWN-UNRELATED-FILE",
         "User file must remain untouched on read-only verify"
     );
     assert!(stages.iter().any(|s| s == "verifying"));
+
+    // Read-only verify on a nonexistent folder must not even create the directory
+    let missing_dir = dest.path().join("does-not-exist-yet");
+    let rep_missing = verify_and_repair(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        &missing_dir,
+        &cfg,
+        false,
+        None,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(!rep_missing.ok);
+    assert!(!missing_dir.exists(), "Read-only verify must not create nonexistent target_dir");
 }
 
 #[tokio::test]
@@ -1256,7 +1285,14 @@ async fn manifest_fetch_rejects_non_https_remote_urls_and_offline_import_respect
     )
     .unwrap();
     assert!(!cancelled.ok);
+    assert!(cancelled.cancelled, "Cancelled offline import must set cancelled=true");
     assert_eq!(cancelled.verified_ok, 0);
+    assert_eq!(
+        cancelled.missing_unrepaired, 0,
+        "Cancelled offline import must NOT report remaining files as missing/damaged"
+    );
+    assert!(cancelled.message_en.to_ascii_lowercase().contains("paused"));
+    assert!(cancelled.message_ar.contains("مؤقتاً"));
 
     let mut import_stages = Vec::new();
     let ok_cancel = AtomicBool::new(false);
@@ -1270,5 +1306,359 @@ async fn manifest_fetch_rejects_non_https_remote_urls_and_offline_import_respect
     )
     .unwrap();
     assert!(imported.ok);
+    assert!(!imported.cancelled);
     assert!(import_stages.iter().any(|s| s == "importing"));
+}
+
+#[tokio::test]
+async fn verify_and_repair_cancellation_reports_paused_cleanly_without_claiming_damage() {
+    let payload_a = deterministic_bytes(11, 2048);
+    let payload_b = deterministic_bytes(22, 2048);
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.1".to_owned(),
+        total_bytes: (payload_a.len() + payload_b.len()) as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![
+            ManifestFile {
+                path: "bin/a.bin".to_owned(),
+                size: payload_a.len() as u64,
+                sha256: sha256_hex(&payload_a),
+                critical: true,
+                mirrors: vec![ManifestMirror {
+                    url: "https://cdn.dukkangames.com/data/2026.12.1/bin/a.bin".to_owned(),
+                    priority: 1,
+                }],
+            },
+            ManifestFile {
+                path: "bin/b.bin".to_owned(),
+                size: payload_b.len() as u64,
+                sha256: sha256_hex(&payload_b),
+                critical: true,
+                mirrors: vec![ManifestMirror {
+                    url: "https://cdn.dukkangames.com/data/2026.12.1/bin/b.bin".to_owned(),
+                    priority: 1,
+                }],
+            },
+        ],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dest.path().join("bin")).unwrap();
+    fs::write(dest.path().join("bin/a.bin"), &payload_a).unwrap();
+
+    let cfg = DownloaderConfig {
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    // Cancel after first file starts verifying in read-only mode
+    let cancel_ro = Arc::new(AtomicBool::new(false));
+    let cancel_ro_cb = Arc::clone(&cancel_ro);
+    let mut ro_stages = Vec::new();
+    let ro_rep = verify_and_repair(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        &cfg,
+        false,
+        Some(&cancel_ro),
+        move |evt| {
+            ro_stages.push(evt.stage);
+            cancel_ro_cb.store(true, Ordering::SeqCst);
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(!ro_rep.ok);
+    assert!(ro_rep.cancelled);
+    assert_eq!(ro_rep.verified_ok, 1);
+    assert_eq!(ro_rep.missing_unrepaired, 0);
+    assert!(ro_rep.message_en.to_ascii_lowercase().contains("paused"));
+    assert!(!ro_rep.message_en.to_ascii_lowercase().contains("damaged"));
+    assert!(ro_rep.message_ar.contains("مؤقتاً"));
+    assert!(!dest.path().join("download-state.json").exists());
+
+    // Cancel immediately in repair mode (refetch_missing=true)
+    let cancel_rw = AtomicBool::new(true);
+    let rw_rep = verify_and_repair(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        &cfg,
+        true,
+        Some(&cancel_rw),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(!rw_rep.ok);
+    assert!(rw_rep.cancelled);
+    assert_eq!(rw_rep.missing_unrepaired, 0);
+    assert!(rw_rep.message_en.to_ascii_lowercase().contains("paused"));
+    assert!(rw_rep.message_ar.contains("مؤقتاً"));
+}
+
+#[tokio::test]
+async fn evaluate_existing_folder_handles_errors_cancel_readonly_and_offline_fallback() {
+    let payload_a = deterministic_bytes(31, 1024);
+    let payload_b = deterministic_bytes(41, 1024);
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.1".to_owned(),
+        total_bytes: (payload_a.len() + payload_b.len()) as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![
+            ManifestFile {
+                path: "bin/a.bin".to_owned(),
+                size: payload_a.len() as u64,
+                sha256: sha256_hex(&payload_a),
+                critical: true,
+                mirrors: vec![ManifestMirror {
+                    url: "https://cdn.dukkangames.com/data/2026.12.1/bin/a.bin".to_owned(),
+                    priority: 1,
+                }],
+            },
+            ManifestFile {
+                path: "bin/b.bin".to_owned(),
+                size: payload_b.len() as u64,
+                sha256: sha256_hex(&payload_b),
+                critical: true,
+                mirrors: vec![ManifestMirror {
+                    url: "https://cdn.dukkangames.com/data/2026.12.1/bin/b.bin".to_owned(),
+                    priority: 1,
+                }],
+            },
+        ],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+
+    let mut routes = BTreeMap::new();
+    routes.insert("/data-manifest.json".to_owned(), make_route(manifest_bytes));
+    let (base, srv) = spawn_mock_http_server(routes).await;
+    let manifest_url = format!("{base}/data-manifest.json");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("Port").join("config.json");
+    let cfg = DownloaderConfig {
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    // 1. Partial folder -> ok=false, zero stray files written, config.json NOT written
+    let partial_dir = tmp.path().join("PartialGame");
+    fs::create_dir_all(partial_dir.join("bin")).unwrap();
+    fs::write(partial_dir.join("bin/a.bin"), &payload_a).unwrap();
+    let partial_res = evaluate_existing_folder(
+        &Client::new(),
+        &partial_dir.to_string_lossy(),
+        Some(&manifest_url),
+        &kp.pub_raw,
+        &cfg_path,
+        &MockFs("NTFS"),
+        &cfg,
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(!partial_res.ok);
+    assert!(!partial_res.cancelled);
+    assert_eq!(partial_res.verified.as_ref().unwrap().verified_ok, 1);
+    assert_eq!(partial_res.verified.as_ref().unwrap().missing_unrepaired, 1);
+    assert!(!partial_dir.join("download-state.json").exists());
+    assert!(!partial_dir.join(".quarantine").exists());
+    assert!(!cfg_path.exists());
+
+    // 2. Cancelled verification -> ok=false, cancelled=true, paused message, config.json NOT written
+    let cancel_flag = AtomicBool::new(true);
+    let cancel_res = evaluate_existing_folder(
+        &Client::new(),
+        &partial_dir.to_string_lossy(),
+        Some(&manifest_url),
+        &kp.pub_raw,
+        &cfg_path,
+        &MockFs("NTFS"),
+        &cfg,
+        Some(&cancel_flag),
+        |_| {},
+    )
+    .await;
+    assert!(!cancel_res.ok);
+    assert!(cancel_res.cancelled);
+    assert!(cancel_res.message_en.to_ascii_lowercase().contains("paused"));
+    assert!(cancel_res.message_ar.contains("مؤقتاً"));
+    assert!(!cfg_path.exists());
+
+    // 3. Real I/O read failure during verify_and_repair MUST NOT silently fall back to offline save!
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(partial_dir.join("bin/a.bin"))
+            .unwrap();
+        let io_err_res = evaluate_existing_folder(
+            &Client::new(),
+            &partial_dir.to_string_lossy(),
+            Some(&manifest_url),
+            &kp.pub_raw,
+            &cfg_path,
+            &MockFs("NTFS"),
+            &cfg,
+            None,
+            |_| {},
+        )
+        .await;
+        drop(locked_file);
+        assert!(
+            !io_err_res.ok,
+            "I/O failure during verification must return ok=false instead of offline fallback"
+        );
+        assert!(!io_err_res.cancelled);
+        assert!(io_err_res.verified.is_none());
+        assert!(!cfg_path.exists(), "Failed verification must NOT save config.json");
+    }
+
+    // 4. Offline fallback (manifest server unreachable) -> saves config.json cleanly
+    srv.abort();
+    let offline_res = evaluate_existing_folder(
+        &Client::new(),
+        &partial_dir.to_string_lossy(),
+        Some("http://127.0.0.1:9/unreachable-manifest.json"),
+        &kp.pub_raw,
+        &cfg_path,
+        &MockFs("NTFS"),
+        &cfg,
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(offline_res.ok);
+    assert!(!offline_res.cancelled);
+    assert!(offline_res.verified.is_none());
+    assert!(cfg_path.is_file(), "Offline fallback should save config.json");
+}
+
+#[tokio::test]
+async fn installer_rejects_oversized_checksums_and_signature_files() {
+    let huge_sums = vec![b'a'; MAX_CHECKSUMS_BYTES + 1024];
+    let huge_sig = vec![b'b'; MAX_SIGNATURE_BYTES + 1024];
+    let small_sums = b"# valid size\n".to_vec();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let huge_sums_c = huge_sums.clone();
+    let huge_sig_c = huge_sig.clone();
+    let small_sums_c = small_sums.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let hs = huge_sums_c.clone();
+            let hsig = huge_sig_c.clone();
+            let ss = small_sums_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                let (ct, body): (&str, Vec<u8>) = match path {
+                    "/repos/Lhbsh12/big-sums/releases/latest" => (
+                        "application/json",
+                        format!(
+                            r#"{{"tag_name":"v1.0.0","assets":[{{"name":"dukkan-port-win64.zip","browser_download_url":"http://127.0.0.1:{port}/dl/port.zip","size":10}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{port}/dl/huge-sums","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{port}/dl/small-sig","size":128}}]}}"#,
+                            hs.len()
+                        )
+                        .into_bytes(),
+                    ),
+                    "/repos/Lhbsh12/big-sig/releases/latest" => (
+                        "application/json",
+                        format!(
+                            r#"{{"tag_name":"v1.0.0","assets":[{{"name":"dukkan-port-win64.zip","browser_download_url":"http://127.0.0.1:{port}/dl/port.zip","size":10}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{port}/dl/small-sums","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{port}/dl/huge-sig","size":{}}}]}}"#,
+                            ss.len(),
+                            hsig.len()
+                        )
+                        .into_bytes(),
+                    ),
+                    "/dl/huge-sums" => ("text/plain", hs),
+                    "/dl/small-sums" => ("text/plain", ss),
+                    "/dl/huge-sig" => ("text/plain", hsig),
+                    "/dl/small-sig" => ("text/plain", vec![b'0'; 128]),
+                    _ => {
+                        let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                        return;
+                    }
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let kp = TestKeypair::generate();
+    let client = Client::new();
+    let api_base = format!("http://127.0.0.1:{port}");
+
+    let err_sums = install_verified_port(
+        &client,
+        &api_base,
+        "Lhbsh12/big-sums",
+        &tmp.path().join("out1"),
+        &tmp.path().join("out1/config.json"),
+        "en",
+        None,
+        &kp.pub_raw,
+        false,
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_sums.to_string().contains("exceeds maximum allowed size"),
+        "Unexpected error for oversized SHA256SUMS.txt: {err_sums}"
+    );
+
+    let err_sig = install_verified_port(
+        &client,
+        &api_base,
+        "Lhbsh12/big-sig",
+        &tmp.path().join("out2"),
+        &tmp.path().join("out2/config.json"),
+        "en",
+        None,
+        &kp.pub_raw,
+        false,
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_sig.to_string().contains("exceeds maximum allowed size"),
+        "Unexpected error for oversized SHA256SUMS.txt.sig: {err_sig}"
+    );
+    srv.abort();
 }
