@@ -4,12 +4,26 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { selectPruneTargets, validateVersionToken } from './manifest-lib.mjs';
 
+function parsePositiveIntOption(value, label) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(`Invalid ${label}: ${JSON.stringify(value)}`);
+  }
+  return String(n);
+}
+
 export function parseSyncR2Args(argv) {
   const args = {
     remoteRoot: 'r2:dukkan-data/data',
     dataVersion: '2026.12.1',
     prune: true,
-    dryRun: false
+    dryRun: false,
+    excludes: [],
+    transfers: '8',
+    s3ChunkSize: null,
+    s3UploadConcurrency: null,
+    stats: null,
+    retries: null
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -18,6 +32,12 @@ export function parseSyncR2Args(argv) {
     else if (flag === '--manifest' && next) { args.manifest = next; i++; }
     else if (flag === '--data-version' && next) { args.dataVersion = next; i++; }
     else if (flag === '--remote-root' && next) { args.remoteRoot = next; i++; }
+    else if (flag === '--exclude' && next) { args.excludes.push(next); i++; }
+    else if (flag === '--transfers' && next) { args.transfers = parsePositiveIntOption(next, 'transfers'); i++; }
+    else if (flag === '--s3-chunk-size' && next) { args.s3ChunkSize = String(next).trim(); i++; }
+    else if (flag === '--s3-upload-concurrency' && next) { args.s3UploadConcurrency = parsePositiveIntOption(next, 's3UploadConcurrency'); i++; }
+    else if (flag === '--stats' && next) { args.stats = String(next).trim(); i++; }
+    else if (flag === '--retries' && next) { args.retries = parsePositiveIntOption(next, 'retries'); i++; }
     else if (flag === '--no-prune') { args.prune = false; }
     else if (flag === '--dry-run') { args.dryRun = true; }
     else if (flag === '--help' || flag === '-h') { args.help = true; }
@@ -26,33 +46,61 @@ export function parseSyncR2Args(argv) {
   return args;
 }
 
-export function buildR2SyncPlan({ dir, manifest, dataVersion, remoteRoot = 'r2:dukkan-data/data', prune = true }) {
+export function buildR2SyncPlan({
+  dir,
+  manifest,
+  dataVersion,
+  remoteRoot = 'r2:dukkan-data/data',
+  prune = true,
+  excludes = [],
+  transfers = '8',
+  s3ChunkSize = null,
+  s3UploadConcurrency = null,
+  stats = null,
+  retries = null
+}) {
   const version = validateVersionToken(dataVersion, 'dataVersion');
   const cleanRemote = String(remoteRoot || 'r2:dukkan-data/data').replace(/\/+$/, '');
   const versionDest = `${cleanRemote}/${version}`;
-  const commands = [
-    [
-      'rclone',
-      [
-        'copy',
-        resolve(dir),
-        versionDest,
-        '--checksum',
-        '--transfers',
-        '8',
-        '--exclude',
-        '*.part',
-        '--exclude',
-        'download-state.json',
-        '--exclude',
-        'data-manifest.json',
-        '--exclude',
-        'data-manifest.json.sig',
-        '--exclude',
-        '.quarantine/**'
-      ]
-    ]
+  const copyArgs = [
+    'copy',
+    resolve(dir),
+    versionDest,
+    '--checksum',
+    '--transfers',
+    parsePositiveIntOption(transfers || '8', 'transfers')
   ];
+  if (s3ChunkSize) {
+    copyArgs.push('--s3-chunk-size', String(s3ChunkSize).trim());
+  }
+  if (s3UploadConcurrency) {
+    copyArgs.push('--s3-upload-concurrency', parsePositiveIntOption(s3UploadConcurrency, 's3UploadConcurrency'));
+  }
+  if (retries) {
+    copyArgs.push('--retries', parsePositiveIntOption(retries, 'retries'), '--low-level-retries', '20', '--retries-sleep', '10s');
+  }
+  if (stats) {
+    copyArgs.push('--stats', String(stats).trim(), '--stats-one-line', '--stats-log-level', 'NOTICE');
+  }
+  copyArgs.push(
+    '--exclude',
+    '*.part',
+    '--exclude',
+    'download-state.json',
+    '--exclude',
+    'data-manifest.json',
+    '--exclude',
+    'data-manifest.json.sig',
+    '--exclude',
+    '.quarantine/**'
+  );
+  for (const pattern of excludes || []) {
+    const clean = String(pattern || '').trim();
+    if (clean) {
+      copyArgs.push('--exclude', clean);
+    }
+  }
+  const commands = [['rclone', copyArgs]];
   if (manifest) {
     const manifestPath = resolve(manifest);
     const sigPath = `${manifestPath}.sig`;
@@ -80,7 +128,7 @@ export function runSyncR2(argv = process.argv.slice(2), { execFn = execFileSync 
   const args = parseSyncR2Args(argv);
   if (args.help) {
     console.log(
-      'Usage: node tools/manifest/sync-r2.mjs --dir <game-data-dir> [--manifest data-manifest.json] [--data-version 2026.12.1] [--remote-root r2:dukkan-data/data] [--no-prune] [--dry-run]'
+      'Usage: node tools/manifest/sync-r2.mjs --dir <game-data-dir> [--manifest data-manifest.json] [--data-version 2026.12.1] [--remote-root r2:dukkan-data/data] [--exclude pattern]... [--transfers 8] [--s3-chunk-size 32M] [--s3-upload-concurrency 2] [--retries 10] [--stats 60s] [--no-prune] [--dry-run]'
     );
     return { ok: true, help: true };
   }

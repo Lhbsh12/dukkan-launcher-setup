@@ -1,7 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { readdir, readFile, stat } from 'node:fs/promises';
-import { relative, resolve, sep } from 'node:path';
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { dirname, relative, resolve, sep } from 'node:path';
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -77,17 +77,45 @@ export function buildMirrorFileUrl(baseUrl, dataVersion, relPath, { appendVersio
   return `${cleanBase}/${encodedPath}`;
 }
 
-export async function sha256File(filePath) {
+export async function sha256File(filePath, { onBytes } = {}) {
   return new Promise((resolvePromise, reject) => {
     const hash = createHash('sha256');
-    const stream = createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
+    const stream = createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 });
+    stream.on('data', (chunk) => {
+      hash.update(chunk);
+      if (onBytes) {
+        onBytes(chunk.length);
+      }
+    });
     stream.on('error', reject);
     stream.on('end', () => resolvePromise(hash.digest('hex')));
   });
 }
 
-export async function scanDataDirectory(rootDir, { optionalPrefixes = [], excludeNames = [] } = {}) {
+async function loadHashCache(absCachePath) {
+  try {
+    const raw = await readFile(absCachePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.version === 1 && parsed.files && typeof parsed.files === 'object') {
+      return { version: 1, files: { ...parsed.files } };
+    }
+  } catch {
+    // Missing or unreadable cache starts fresh.
+  }
+  return { version: 1, files: {} };
+}
+
+async function saveHashCache(absCachePath, cache) {
+  await mkdir(dirname(absCachePath), { recursive: true });
+  const tmpPath = `${absCachePath}.tmp.${process.pid}`;
+  await writeFile(tmpPath, JSON.stringify(cache, null, 2) + '\n', 'utf8');
+  await rename(tmpPath, absCachePath);
+}
+
+export async function scanDataDirectory(
+  rootDir,
+  { optionalPrefixes = [], excludeNames = [], hashCachePath = null, onProgress = null } = {}
+) {
   const absRoot = resolve(rootDir);
   const rootStats = await stat(absRoot);
   if (!rootStats.isDirectory()) {
@@ -97,8 +125,9 @@ export async function scanDataDirectory(rootDir, { optionalPrefixes = [], exclud
   const normalizedOptional = optionalPrefixes
     .map((p) => String(p || '').replaceAll('\\', '/').replace(/^\/+/, ''))
     .filter(Boolean);
-  const ignored = new Set(['data-manifest.json', 'data-manifest.json.sig', '.quarantine', 'download-state.json', ...excludeNames]);
-  const files = [];
+  const normalizedExcludes = excludeNames.map((n) => String(n || '').replaceAll('\\', '/').trim()).filter(Boolean);
+  const ignored = new Set(['data-manifest.json', 'data-manifest.json.sig', '.quarantine', 'download-state.json', ...normalizedExcludes]);
+  const rawEntries = [];
 
   async function walk(currentDir) {
     const entries = await readdir(currentDir, { withFileTypes: true });
@@ -116,34 +145,111 @@ export async function scanDataDirectory(rootDir, { optionalPrefixes = [], exclud
       }
       const relNative = relative(absRoot, fullPath);
       const relPosix = relNative.split(sep).join('/');
+      if (ignored.has(relPosix)) {
+        continue;
+      }
       validateRelativePath(relPosix);
 
       const fileStat = await stat(fullPath);
       if (!Number.isSafeInteger(fileStat.size) || fileStat.size < 0) {
         throw new Error(`Invalid file size for ${relPosix}`);
       }
-      const sha256 = await sha256File(fullPath);
-      const critical = !normalizedOptional.some(
-        (prefix) => relPosix === prefix || relPosix.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`)
-      );
-      files.push({
-        path: relPosix,
+      rawEntries.push({
+        fullPath,
+        relPosix,
         size: fileStat.size,
-        sha256,
-        critical
+        mtimeMs: Math.trunc(fileStat.mtimeMs)
       });
     }
   }
 
   await walk(absRoot);
-  if (files.length === 0) {
+  if (rawEntries.length === 0) {
     throw new Error(`No game data files found in ${absRoot}`);
   }
 
-  files.sort((a, b) => compareUtf8(a.path, b.path));
-  const totalBytes = files.reduce((sum, item) => sum + item.size, 0);
+  rawEntries.sort((a, b) => compareUtf8(a.relPosix, b.relPosix));
+  const totalBytes = rawEntries.reduce((sum, item) => sum + item.size, 0);
   if (!Number.isSafeInteger(totalBytes) || totalBytes < 0) {
     throw new Error('Total manifest byte size exceeds safe integer range');
+  }
+
+  const absCachePath = hashCachePath ? resolve(hashCachePath) : null;
+  const cache = absCachePath ? await loadHashCache(absCachePath) : null;
+  const PROGRESS_STEP_BYTES = 2 * 1024 * 1024 * 1024;
+  const files = [];
+  let bytesDone = 0;
+
+  for (let idx = 0; idx < rawEntries.length; idx++) {
+    const item = rawEntries[idx];
+    const cachedEntry = cache?.files?.[item.relPosix];
+    let sha256 = '';
+    let cached = false;
+
+    if (
+      cachedEntry &&
+      cachedEntry.size === item.size &&
+      cachedEntry.mtimeMs === item.mtimeMs &&
+      SHA256_HEX_RE.test(String(cachedEntry.sha256 || ''))
+    ) {
+      sha256 = cachedEntry.sha256;
+      cached = true;
+      bytesDone += item.size;
+    } else {
+      let fileBytesSinceReport = 0;
+      sha256 = await sha256File(item.fullPath, {
+        onBytes: (chunkBytes) => {
+          bytesDone += chunkBytes;
+          if (onProgress) {
+            fileBytesSinceReport += chunkBytes;
+            if (fileBytesSinceReport >= PROGRESS_STEP_BYTES) {
+              fileBytesSinceReport = 0;
+              onProgress({
+                stage: 'file_progress',
+                index: idx + 1,
+                totalFiles: rawEntries.length,
+                path: item.relPosix,
+                size: item.size,
+                bytesDone,
+                totalBytes,
+                cached: false
+              });
+            }
+          }
+        }
+      });
+      if (absCachePath && cache) {
+        cache.files[item.relPosix] = {
+          size: item.size,
+          mtimeMs: item.mtimeMs,
+          sha256
+        };
+        await saveHashCache(absCachePath, cache);
+      }
+    }
+
+    const critical = !normalizedOptional.some(
+      (prefix) => item.relPosix === prefix || item.relPosix.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`)
+    );
+    files.push({
+      path: item.relPosix,
+      size: item.size,
+      sha256,
+      critical
+    });
+
+    if (onProgress) {
+      onProgress({
+        stage: 'file_done',
+        index: idx + 1,
+        totalFiles: rawEntries.length,
+        path: item.relPosix,
+        size: item.size,
+        bytesDone,
+        totalBytes,
+        cached
+      });
+    }
   }
 
   return { rootDir: absRoot, files, totalBytes };
@@ -351,6 +457,9 @@ export async function generateManifestV2({
   minClientVersion = '1.0.0',
   mirrors = [],
   optionalPrefixes = [],
+  excludeNames = [],
+  hashCachePath = null,
+  onProgress = null,
   privateKeyPem
 }) {
   const cleanGameId = validateGameId(gameId);
@@ -360,7 +469,7 @@ export async function generateManifestV2({
     throw new Error('At least one mirror must be provided');
   }
 
-  const scan = await scanDataDirectory(dir, { optionalPrefixes });
+  const scan = await scanDataDirectory(dir, { optionalPrefixes, excludeNames, hashCachePath, onProgress });
   const files = scan.files.map((file) => {
     const fileMirrors = sortMirrors(
       mirrors.map((m, idx) => ({

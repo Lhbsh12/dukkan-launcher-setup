@@ -12,6 +12,9 @@ export function parseGenerateArgs(argv) {
     primaryBaseUrl: 'https://cdn.dukkangames.com/data',
     fallbackBaseUrls: [],
     optionalPrefixes: [],
+    excludeNames: [],
+    hashCache: null,
+    progress: false,
     flatUrls: false
   };
   for (let i = 0; i < argv.length; i++) {
@@ -25,6 +28,9 @@ export function parseGenerateArgs(argv) {
     else if (flag === '--primary-base-url' && next) { args.primaryBaseUrl = next; i++; }
     else if (flag === '--fallback-base-url' && next) { args.fallbackBaseUrls.push(next); i++; }
     else if (flag === '--optional-prefix' && next) { args.optionalPrefixes.push(next); i++; }
+    else if (flag === '--exclude' && next) { args.excludeNames.push(next); i++; }
+    else if (flag === '--hash-cache' && next) { args.hashCache = next; i++; }
+    else if (flag === '--progress') { args.progress = true; }
     else if (flag === '--key' && next) { args.key = next; i++; }
     else if (flag === '--flat-urls') { args.flatUrls = true; }
     else if (flag === '--dry-run') { args.dryRun = true; }
@@ -38,7 +44,7 @@ export async function runGenerateManifest(argv = process.argv.slice(2)) {
   const args = parseGenerateArgs(argv);
   if (args.help) {
     console.log(
-      'Usage: node tools/manifest/generate-manifest.mjs --dir <game-data-dir> [--out data-manifest.json] [--game-id gta-vi] [--data-version 2026.12.1] [--min-client-version 1.0.0] [--primary-base-url URL] [--fallback-base-url URL]... [--optional-prefix path]... [--key path.pem] [--dry-run]'
+      'Usage: node tools/manifest/generate-manifest.mjs --dir <game-data-dir> [--out data-manifest.json] [--game-id gta-vi] [--data-version 2026.12.1] [--min-client-version 1.0.0] [--primary-base-url URL] [--fallback-base-url URL]... [--optional-prefix path]... [--exclude name]... [--hash-cache path] [--progress] [--key path.pem] [--dry-run]'
     );
     return null;
   }
@@ -55,6 +61,20 @@ export async function runGenerateManifest(argv = process.argv.slice(2)) {
     }))
   ];
 
+  const onProgress = args.progress
+    ? (ev) => {
+        const pct = ev.totalBytes > 0 ? ((ev.bytesDone / ev.totalBytes) * 100).toFixed(1) : '100.0';
+        const doneGiB = (ev.bytesDone / 1073741824).toFixed(2);
+        const totalGiB = (ev.totalBytes / 1073741824).toFixed(2);
+        if (ev.stage === 'file_done') {
+          const mode = ev.cached ? 'CACHED' : 'HASHED';
+          process.stderr.write(`[${ev.index}/${ev.totalFiles}] ${mode} ${ev.path} (${doneGiB}/${totalGiB} GiB, ${pct}%)\n`);
+        } else {
+          process.stderr.write(`[${ev.index}/${ev.totalFiles}] HASHING ${ev.path} (${doneGiB}/${totalGiB} GiB, ${pct}%)\n`);
+        }
+      }
+    : null;
+
   const privateKeyPem = await loadPrivateKeyPem(args.key);
   const manifest = await generateManifestV2({
     dir: args.dir,
@@ -63,6 +83,9 @@ export async function runGenerateManifest(argv = process.argv.slice(2)) {
     minClientVersion: args.minClientVersion,
     mirrors,
     optionalPrefixes: args.optionalPrefixes,
+    excludeNames: args.excludeNames,
+    hashCachePath: args.hashCache,
+    onProgress,
     privateKeyPem
   });
 

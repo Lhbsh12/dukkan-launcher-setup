@@ -8,6 +8,7 @@ import {
   buildSigningPayload,
   computeRootsHash,
   generateManifestV2,
+  scanDataDirectory,
   selectPruneTargets,
   signManifest,
   validateRelativePath,
@@ -263,5 +264,83 @@ test('emits canonical cross-language test-vector.json signed with persistent man
     };
     writeFileSync(vectorPath, JSON.stringify(outObj, null, 2) + '\n', 'utf8');
     assert.equal(existsSync(vectorPath), true);
+  }
+});
+
+test('supports --exclude, resumable --hash-cache reuse, and sync-r2 S3/exclude flags', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dukkan-manifest-cache-'));
+  const dataDir = join(dir, 'data');
+  const cacheFile = join(dir, 'cache', 'hash-cache.json');
+  const outFile = join(dir, 'dist', 'data-manifest.json');
+  try {
+    makeSampleDataTree(dataDir);
+    writeFileSync(join(dataDir, 'unins000.dat'), Buffer.from('SKIP-UNINSTALLER-DAT'));
+    writeFileSync(join(dataDir, 'unins000.exe'), Buffer.from('SKIP-UNINSTALLER-EXE'));
+
+    const { privateKeyPem, publicKeyHex } = getManifestKeys();
+    const keyFile = join(dir, 'signing.key');
+    writeFileSync(keyFile, privateKeyPem, 'utf8');
+
+    const first = await runGenerateManifest([
+      '--dir', dataDir,
+      '--game-id', 'gta-vi',
+      '--data-version', '2026.12.13',
+      '--min-client-version', '1.1.4',
+      '--exclude', 'unins000.dat',
+      '--exclude', 'unins000.exe',
+      '--hash-cache', cacheFile,
+      '--key', keyFile,
+      '--dry-run'
+    ]);
+    assert.equal(first.files.length, 3);
+    assert.equal(first.files.some((f) => f.path.startsWith('unins000.')), false);
+    assert.equal(existsSync(cacheFile), true);
+
+    const events = [];
+    const scanReuse = await scanDataDirectory(dataDir, {
+      excludeNames: ['unins000.dat', 'unins000.exe'],
+      hashCachePath: cacheFile,
+      onProgress: (ev) => events.push(ev)
+    });
+    assert.equal(scanReuse.files.length, 3);
+    assert.equal(events.length, 3);
+    assert.equal(events.every((ev) => ev.stage === 'file_done' && ev.cached === true), true);
+
+    const second = await runGenerateManifest([
+      '--dir', dataDir,
+      '--out', outFile,
+      '--game-id', 'gta-vi',
+      '--data-version', '2026.12.13',
+      '--min-client-version', '1.1.4',
+      '--exclude', 'unins000.dat',
+      '--exclude', 'unins000.exe',
+      '--hash-cache', cacheFile,
+      '--key', keyFile
+    ]);
+    assert.equal(second.totalBytes, first.totalBytes);
+    assert.equal(verifyManifest(JSON.parse(readFileSync(outFile, 'utf8')), publicKeyHex).ok, true);
+
+    const r2Dry = runSyncR2([
+      '--dir', dataDir,
+      '--manifest', outFile,
+      '--data-version', '2026.12.13',
+      '--exclude', 'unins000.dat',
+      '--exclude', 'unins000.exe',
+      '--transfers', '4',
+      '--s3-chunk-size', '32M',
+      '--s3-upload-concurrency', '2',
+      '--retries', '10',
+      '--stats', '60s',
+      '--dry-run'
+    ]);
+    assert.equal(r2Dry.ok, true);
+    assert.match(r2Dry.commands[0], /--transfers 4/);
+    assert.match(r2Dry.commands[0], /--s3-chunk-size 32M/);
+    assert.match(r2Dry.commands[0], /--s3-upload-concurrency 2/);
+    assert.match(r2Dry.commands[0], /--retries 10/);
+    assert.match(r2Dry.commands[0], /--stats 60s --stats-one-line --stats-log-level NOTICE/);
+    assert.match(r2Dry.commands[0], /--exclude unins000\.dat --exclude unins000\.exe/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
