@@ -22,13 +22,13 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::{
-    activation::atomic_write_bytes,
+    activation::{ActivationReceipt, atomic_write_bytes},
     installer::{SETUP_VERSION, check_min_client_version, sha256_file_hex},
     preflight::{
         DiskSpaceProvider, FilesystemChecker, OsSystemProvider, format_gb, is_fat32_or_fat,
         probe_mirrors, validate_target_filesystem,
     },
-    telemetry::{TelemetryReport, sanitize_host_label, send_telemetry},
+    telemetry::{TelemetryReport, sanitize_host_label, send_telemetry_with_receipt},
 };
 
 pub const MANIFEST_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/manifest-signing.pub");
@@ -122,6 +122,7 @@ pub struct DownloaderConfig {
     pub request_timeout: Duration,
     pub current_client_version: String,
     pub api_base: Option<String>,
+    pub activation_receipt: Option<ActivationReceipt>,
     pub fs_checker: Arc<dyn FilesystemChecker>,
     pub space_provider: Arc<dyn DiskSpaceProvider>,
 }
@@ -138,6 +139,7 @@ impl Default for DownloaderConfig {
             request_timeout: Duration::from_secs(30),
             current_client_version: SETUP_VERSION.to_owned(),
             api_base: Some(crate::activation::DEFAULT_API_BASE.to_owned()),
+            activation_receipt: None,
             fs_checker: Arc::new(OsSystemProvider),
             space_provider: Arc::new(OsSystemProvider),
         }
@@ -181,6 +183,7 @@ pub struct DownloadOutcome {
 pub struct VerifyRepairReport {
     pub ok: bool,
     pub cancelled: bool,
+    pub update_required: bool,
     pub verified_ok: usize,
     pub repaired: usize,
     pub fetched_deferred: usize,
@@ -1653,7 +1656,13 @@ where
             degradation_step,
             os_summary: None,
         };
-        let _ = send_telemetry(client, api_base, &report).await;
+        let _ = send_telemetry_with_receipt(
+            client,
+            api_base,
+            &report,
+            cfg.activation_receipt.as_ref(),
+        )
+        .await;
     }
 
     on_progress(DownloadProgressEvent {
@@ -1709,6 +1718,31 @@ where
 {
     verify_manifest_v2(manifest, public_key)?;
     if refetch_missing {
+        let ver_status = check_min_client_version(&cfg.current_client_version, &manifest.min_client_version)?;
+        if ver_status.update_required {
+            return Ok(VerifyRepairReport {
+                ok: false,
+                cancelled: false,
+                update_required: true,
+                verified_ok: 0,
+                repaired: 0,
+                fetched_deferred: 0,
+                missing_unrepaired: manifest.files.len(),
+                quarantined_files: Vec::new(),
+                bytes_transferred: 0,
+                mirror_switches: 0,
+                retry_count: 0,
+                host_used: "local-verify".to_owned(),
+                message_en: format!(
+                    "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanSetup.exe and run Repair again.",
+                    ver_status.current_version, ver_status.min_required_version
+                ),
+                message_ar: format!(
+                    "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanSetup.exe وأعد المحاولة.",
+                    ver_status.current_version, ver_status.min_required_version
+                ),
+            });
+        }
         let fs_name = cfg
             .fs_checker
             .filesystem_name(target_dir)
@@ -1718,6 +1752,7 @@ where
             return Ok(VerifyRepairReport {
                 ok: false,
                 cancelled: false,
+                update_required: false,
                 verified_ok: 0,
                 repaired: 0,
                 fetched_deferred: 0,
@@ -1912,7 +1947,7 @@ where
     if !cancelled
         && let Some(api_base) = &cfg.api_base
     {
-        let _ = send_telemetry(
+        let _ = send_telemetry_with_receipt(
             client,
             api_base,
             &TelemetryReport {
@@ -1927,6 +1962,7 @@ where
                 degradation_step: if !refetch_missing { 5 } else { 4 },
                 os_summary: None,
             },
+            cfg.activation_receipt.as_ref(),
         )
         .await;
     }
@@ -1972,6 +2008,7 @@ where
     Ok(VerifyRepairReport {
         ok,
         cancelled,
+        update_required: false,
         verified_ok,
         repaired,
         fetched_deferred,
@@ -2219,6 +2256,7 @@ where
     Ok(VerifyRepairReport {
         ok,
         cancelled,
+        update_required: false,
         verified_ok,
         repaired: 0,
         fetched_deferred: 0,

@@ -5,10 +5,13 @@
 
   const GUIDE_URL = 'https://dukkangames.com/launcher-guide';
   const WHATSAPP_BASE = 'https://wa.me/962776473265';
+  const SETUP_LATEST_DOWNLOAD_URL =
+    'https://github.com/Lhbsh12/dukkan-launcher-setup/releases/latest/download/DukkanSetup.exe';
 
   const state = {
     step: 1,
     lang: 'en',
+    setupVersion: '1.1.4',
     locales: {},
     activated: false,
     cachedCodePrefix: null,
@@ -117,7 +120,30 @@
       const detail = document.createElement('p');
       detail.textContent = state.lang === 'ar' ? check.detailAr : check.detailEn;
       info.append(title, detail);
-      if (check.actionUrl) {
+      if (check.actionKind === 'install_vcpp') {
+        const actions = document.createElement('div');
+        actions.className = 'button-wrap check-item-actions';
+
+        const installBtn = document.createElement('button');
+        installBtn.type = 'button';
+        installBtn.id = 'btn-install-vcpp';
+        installBtn.className = 'btn btn-primary btn-sm';
+        installBtn.textContent = t('btnInstallVcpp');
+        installBtn.disabled = state.busy || state.preflightBusy;
+        installBtn.addEventListener('click', installVcppRuntime);
+        actions.append(installBtn);
+
+        if (check.actionUrl) {
+          const fallbackLink = document.createElement('button');
+          fallbackLink.type = 'button';
+          fallbackLink.className = 'link-btn';
+          fallbackLink.textContent =
+            (state.lang === 'ar' ? check.actionLabelAr : check.actionLabelEn) || t('btnOpenVcppBrowser');
+          fallbackLink.addEventListener('click', () => invoke('open_external_url', { url: check.actionUrl }));
+          actions.append(fallbackLink);
+        }
+        info.append(actions);
+      } else if (check.actionUrl) {
         const act = document.createElement('button');
         act.type = 'button';
         act.className = 'link-btn';
@@ -182,6 +208,7 @@
     '#btn-activate',
     '#btn-use-cached',
     '#btn-activation-continue-inline',
+    '#btn-install-vcpp',
     '#btn-install-port',
     '#btn-browse-port',
     '#port-install-dir',
@@ -398,7 +425,26 @@
     if (existInput) existInput.value = dir;
   }
 
-  async function runPreflight() {
+  async function installVcppRuntime() {
+    if (state.busy || state.preflightBusy) return;
+    setBusy(true);
+    setStatus('preflight-status', 'preflight-status-text', t('vcppInstalling'), 'info');
+    try {
+      const res = await invoke('install_vcpp_runtime');
+      const msg = state.lang === 'ar' ? res.messageAr : res.messageEn;
+      const kind = res.ok ? 'ok' : res.cancelled ? 'info' : 'error';
+      setStatus('preflight-status', 'preflight-status-text', msg, kind);
+      setBusy(false);
+      if (res.ok) {
+        await runPreflight({ preserveStatus: true });
+      }
+    } catch (err) {
+      setStatus('preflight-status', 'preflight-status-text', String(err), 'error');
+      setBusy(false);
+    }
+  }
+
+  async function runPreflight({ preserveStatus = false } = {}) {
     const seq = ++state.preflightSeq;
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
     const manifestUrl = document.getElementById('manifest-url-input').value.trim();
@@ -407,9 +453,11 @@
     const nextBtn = document.getElementById('btn-s3-next');
     const browseBtn = document.getElementById('btn-browse-data-s3');
     const recheckBtn = document.getElementById('btn-recheck');
+    const statusBox = document.getElementById('preflight-status');
 
     state.preflightBusy = true;
     syncGameDirInputs(targetDir);
+    if (!preserveStatus && statusBox) statusBox.hidden = true;
     if (nextBtn) nextBtn.disabled = true;
     if (browseBtn) browseBtn.disabled = true;
     if (recheckBtn) recheckBtn.disabled = true;
@@ -466,6 +514,7 @@
   async function bootstrap() {
     await loadLocales();
     const init = await invoke('get_initial_state');
+    state.setupVersion = init.setupVersion || state.setupVersion;
     state.portRepo = init.defaultPortRepo;
     state.portDir = init.defaultPortDir;
     state.portInstalled = Boolean(init.isPortInstalled);
@@ -515,6 +564,9 @@
   );
   document.getElementById('btn-data-whatsapp').addEventListener('click', () =>
     invoke('open_external_url', { url: WHATSAPP_BASE })
+  );
+  document.getElementById('btn-data-update-setup').addEventListener('click', () =>
+    invoke('open_external_url', { url: SETUP_LATEST_DOWNLOAD_URL })
   );
 
   const codeInput = document.getElementById('activation-code-input');
@@ -684,6 +736,16 @@
         critical: info.criticalCount,
         gb
       });
+      if (info.updateRequired) {
+        showDataOutcome(
+          false,
+          t('setupUpdateRequired', {
+            current: state.setupVersion,
+            required: info.minClientVersion
+          }),
+          { offerUpdate: true, resetReady: false }
+        );
+      }
     } catch (err) {
       out.textContent = String(err);
     } finally {
@@ -695,14 +757,22 @@
     if (state.dataReady) goToStep(6);
   });
 
-  function showDataOutcome(ok, msg, { offerHelp = false, infoOnly = false, resetReady = true } = {}) {
+  function showDataOutcome(
+    ok,
+    msg,
+    { offerHelp = false, infoOnly = false, resetReady = true, offerUpdate = false } = {}
+  ) {
     const kind = ok ? 'ok' : infoOnly ? 'info' : 'error';
     setStatus('data-status', 'data-status-text', msg, kind);
     const inlineNext = document.getElementById('btn-data-continue-inline');
+    const updateBtn = document.getElementById('btn-data-update-setup');
     const waBtn = document.getElementById('btn-data-whatsapp');
     if (inlineNext) {
       inlineNext.hidden = !ok;
       if (ok) inlineNext.disabled = false;
+    }
+    if (updateBtn) {
+      updateBtn.hidden = ok || !offerUpdate;
     }
     if (waBtn) waBtn.hidden = ok || !offerHelp;
     if (ok) {
@@ -712,9 +782,14 @@
       if (btnFull) btnFull.textContent = t('btnDownloadFull');
       document.getElementById('btn-s5-next').disabled = false;
       inlineNext?.focus();
-    } else if (resetReady) {
-      state.dataReady = false;
-      document.getElementById('btn-s5-next').disabled = true;
+    } else {
+      if (resetReady) {
+        state.dataReady = false;
+        document.getElementById('btn-s5-next').disabled = true;
+      }
+      if (offerUpdate) {
+        updateBtn?.focus();
+      }
     }
   }
 
@@ -735,6 +810,7 @@
       const msg = state.lang === 'ar' ? out.messageAr : out.messageEn;
       const ok = out.status === 'completed' || out.status === 'selective_completed';
       const pausedByUser = out.status === 'paused_aborted';
+      const needsUpdate = out.status === 'update_required';
       if (pausedByUser || out.status === 'paused_disk_full') {
         state.downloadPaused = true;
         btnFull.textContent = t('btnResumeDownload');
@@ -751,7 +827,8 @@
       }
       finalizeDataProgress(ok);
       showDataOutcome(ok, msg, {
-        offerHelp: !ok && !pausedByUser,
+        offerUpdate: needsUpdate,
+        offerHelp: !ok && !pausedByUser && !needsUpdate,
         infoOnly: pausedByUser
       });
     } catch (err) {
@@ -782,10 +859,12 @@
         apiBase: null
       });
       const cancelled = Boolean(rep.cancelled);
+      const needsUpdate = Boolean(rep.updateRequired);
       if (rep.ok) syncGameDirInputs(targetDir);
       finalizeDataProgress(Boolean(rep.ok));
       showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, {
-        offerHelp: !rep.ok && !cancelled,
+        offerUpdate: needsUpdate,
+        offerHelp: !rep.ok && !cancelled && !needsUpdate,
         infoOnly: cancelled
       });
     } catch (err) {
@@ -811,14 +890,18 @@
       const url = document.getElementById('manifest-url-input').value.trim();
       const saved = await invoke('export_checklist', { manifestUrl: url, destPath });
       const inlineNext = document.getElementById('btn-data-continue-inline');
+      const updateBtn = document.getElementById('btn-data-update-setup');
       const waBtn = document.getElementById('btn-data-whatsapp');
       if (inlineNext) inlineNext.hidden = !state.dataReady;
+      if (updateBtn) updateBtn.hidden = true;
       if (waBtn) waBtn.hidden = true;
       setStatus('data-status', 'data-status-text', saved, 'ok');
     } catch (err) {
       const inlineNext = document.getElementById('btn-data-continue-inline');
+      const updateBtn = document.getElementById('btn-data-update-setup');
       const waBtn = document.getElementById('btn-data-whatsapp');
       if (inlineNext) inlineNext.hidden = true;
+      if (updateBtn) updateBtn.hidden = true;
       if (waBtn) waBtn.hidden = false;
       setStatus('data-status', 'data-status-text', String(err), 'error');
     } finally {
@@ -834,10 +917,12 @@
     try {
       const rep = await invoke('import_offline_package', { bundleDir, targetDir });
       const cancelled = Boolean(rep.cancelled);
+      const needsUpdate = Boolean(rep.updateRequired);
       if (rep.ok) syncGameDirInputs(targetDir);
       finalizeDataProgress(Boolean(rep.ok));
       showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, {
-        offerHelp: !rep.ok && !cancelled,
+        offerUpdate: needsUpdate,
+        offerHelp: !rep.ok && !cancelled && !needsUpdate,
         infoOnly: cancelled
       });
     } catch (err) {

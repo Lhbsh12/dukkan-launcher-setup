@@ -5,7 +5,8 @@ use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
 use dukkan_setup::{
     DownloaderRuntimeState, ExistingFolderResult, InitialWizardState, ManifestPreview,
     activation::{
-        ActivationResult, DEFAULT_API_BASE, activate_code_with_api, default_activation_cache_path,
+        ActivationReceipt, ActivationResult, DEFAULT_API_BASE, activate_code_with_api,
+        default_activation_cache_path, load_cached_activation,
     },
     build_initial_wizard_state, evaluate_existing_folder,
     fingerprint::collect_fingerprint,
@@ -16,13 +17,24 @@ use dukkan_setup::{
         import_offline_bundle_with_progress, verify_and_repair,
     },
     installer::{
-        DEFAULT_PORT_REPO, PORT_RELEASE_PUBLIC_KEY, PortInstallResult, SETUP_VERSION,
-        check_min_client_version, default_port_config_path, default_port_install_dir,
-        detect_installed_port, install_verified_port, save_port_config,
+        DEFAULT_PORT_REPO, PORT_RELEASE_PUBLIC_KEY, PortInstallResult,
+        SETUP_LATEST_DOWNLOAD_URL, SETUP_VERSION, check_min_client_version,
+        default_port_config_path, default_port_install_dir, detect_installed_port,
+        install_verified_port, save_port_config,
     },
-    preflight::{OsSystemProvider, PreflightReport, collect_os_gpu_summary, run_preflight_checks},
+    preflight::{
+        CheckItem, OsSystemProvider, PreflightReport, VcppInstallResult,
+        collect_os_gpu_summary, download_and_install_vcpp, run_preflight_checks,
+    },
 };
 use tauri::{AppHandle, Emitter, State};
+
+fn load_current_machine_receipt() -> Option<ActivationReceipt> {
+    collect_fingerprint()
+        .ok()
+        .and_then(|fp| load_cached_activation(&default_activation_cache_path(), &fp.machine_hash))
+        .map(|cached| cached.receipt)
+}
 
 #[tauri::command]
 fn get_initial_state() -> InitialWizardState {
@@ -102,6 +114,7 @@ async fn run_preflight(
     let mut total_bytes = fallback_total_bytes.unwrap_or(0);
     let mut already_bytes = 0u64;
     let mut probe_urls = Vec::new();
+    let mut update_check_item: Option<CheckItem> = None;
 
     if let Some(url) = manifest_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(manifest) =
@@ -109,6 +122,28 @@ async fn run_preflight(
         {
             total_bytes = manifest.total_bytes;
             already_bytes = estimate_committed_bytes(&manifest, &target);
+            if let Ok(ver_status) = check_min_client_version(SETUP_VERSION, &manifest.min_client_version)
+                && ver_status.update_required
+            {
+                update_check_item = Some(CheckItem {
+                    id: "setup_update".to_owned(),
+                    level: "red".to_owned(),
+                    title_en: format!(
+                        "Setup update required (v{} -> v{})",
+                        ver_status.current_version, ver_status.min_required_version
+                    ),
+                    title_ar: format!(
+                        "يلزم تحديث أداة التثبيت (v{} ← v{})",
+                        ver_status.current_version, ver_status.min_required_version
+                    ),
+                    detail_en: "A newer DukkanSetup.exe is required for this release. Click below to download it, then open the new file.".to_owned(),
+                    detail_ar: "يتطلب هذا الإصدار نسخة أحدث من DukkanSetup.exe. اضغط بالأسفل لتحميلها ثم افتح الملف الجديد.".to_owned(),
+                    action_url: Some(SETUP_LATEST_DOWNLOAD_URL.to_owned()),
+                    action_label_en: Some("Download Latest DukkanSetup.exe ↗".to_owned()),
+                    action_label_ar: Some("تحميل أحدث إصدار من أداة التثبيت ↗".to_owned()),
+                    action_kind: None,
+                });
+            }
             for f in &manifest.files {
                 for m in &f.mirrors {
                     if !probe_urls.contains(&m.url) {
@@ -120,7 +155,7 @@ async fn run_preflight(
         }
     }
 
-    Ok(run_preflight_checks(
+    let mut report = run_preflight_checks(
         &state.client,
         &target,
         total_bytes,
@@ -129,7 +164,17 @@ async fn run_preflight(
         &OsSystemProvider,
         &OsSystemProvider,
     )
-    .await)
+    .await;
+    if let Some(update_item) = update_check_item {
+        report.can_proceed = false;
+        report.checks.insert(0, update_item);
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+async fn install_vcpp_runtime() -> Result<VcppInstallResult, String> {
+    download_and_install_vcpp().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -191,7 +236,10 @@ async fn start_game_download(
     } else {
         DownloadMode::Full
     };
-    let mut cfg = DownloaderConfig::default();
+    let mut cfg = DownloaderConfig {
+        activation_receipt: load_current_machine_receipt(),
+        ..DownloaderConfig::default()
+    };
     if let Some(base) = api_base.filter(|s| !s.trim().is_empty()) {
         cfg.api_base = Some(base);
     }
@@ -235,7 +283,10 @@ async fn verify_or_repair_data(
     let manifest = fetch_verified_manifest(&state.client, manifest_url.trim(), MANIFEST_PUBLIC_KEY)
         .await
         .map_err(|e| e.to_string())?;
-    let mut cfg = DownloaderConfig::default();
+    let mut cfg = DownloaderConfig {
+        activation_receipt: load_current_machine_receipt(),
+        ..DownloaderConfig::default()
+    };
     if let Some(base) = api_base.filter(|s| !s.trim().is_empty()) {
         cfg.api_base = Some(base);
     }
@@ -407,6 +458,7 @@ fn main() {
             activate_code,
             fetch_manifest_info,
             run_preflight,
+            install_vcpp_runtime,
             install_port,
             check_port_installed,
             start_game_download,

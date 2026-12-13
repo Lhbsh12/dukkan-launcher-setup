@@ -24,6 +24,8 @@ pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
 pub const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024; // 1 MB
 pub const MAX_SIGNATURE_BYTES: usize = 64 * 1024; // 64 KB
 pub const SETUP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SETUP_LATEST_DOWNLOAD_URL: &str =
+    "https://github.com/Lhbsh12/dukkan-launcher-setup/releases/latest/download/DukkanSetup.exe";
 pub const PORT_RELEASE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/dukkan-port-release.pub");
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

@@ -9,6 +9,7 @@ use reqwest::Client;
 use serde::Serialize;
 
 pub const VC_REDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
+const MAX_VCPP_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 pub trait FilesystemChecker: Send + Sync {
     fn filesystem_name(&self, path: &Path) -> Result<String>;
@@ -43,6 +44,253 @@ pub struct CheckItem {
     pub action_url: Option<String>,
     pub action_label_en: Option<String>,
     pub action_label_ar: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcppInstallResult {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub reboot_recommended: bool,
+    pub message_en: String,
+    pub message_ar: String,
+}
+
+pub fn is_trusted_vcpp_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "aka.ms" | "download.visualstudio.microsoft.com" | "download.microsoft.com" | "go.microsoft.com"
+    ) || lower.ends_with(".download.visualstudio.microsoft.com")
+        || lower.ends_with(".download.microsoft.com")
+}
+
+pub fn classify_vcpp_exit_code(code: i32) -> VcppInstallResult {
+    match code {
+        0 => VcppInstallResult {
+            ok: true,
+            cancelled: false,
+            reboot_recommended: false,
+            message_en: "Microsoft Visual C++ Runtime installed successfully!".to_owned(),
+            message_ar: "تم تثبيت حزمة التشغيل (Microsoft Visual C++) بنجاح!".to_owned(),
+        },
+        3010 => VcppInstallResult {
+            ok: true,
+            cancelled: false,
+            reboot_recommended: true,
+            message_en: "Microsoft Visual C++ Runtime installed! Restarting your PC later is recommended if a game doesn't open."
+                .to_owned(),
+            message_ar: "تم تثبيت حزمة التشغيل (Microsoft Visual C++)! يُنصح بإعادة تشغيل الجهاز لاحقاً إذا لم تفتح اللعبة."
+                .to_owned(),
+        },
+        1638 => VcppInstallResult {
+            ok: true,
+            cancelled: false,
+            reboot_recommended: false,
+            message_en: "A newer Microsoft Visual C++ Runtime is already installed on your PC."
+                .to_owned(),
+            message_ar: "يوجد بالفعل إصدار أحدث من حزمة تشغيل (Microsoft Visual C++) على جهازك."
+                .to_owned(),
+        },
+        1602 | 1223 => VcppInstallResult {
+            ok: false,
+            cancelled: true,
+            reboot_recommended: false,
+            message_en: "Installation was cancelled. You can click the Install button again anytime."
+                .to_owned(),
+            message_ar: "تم إلغاء التثبيت. يمكنك الضغط على زر التثبيت مجدداً في أي وقت.".to_owned(),
+        },
+        other => VcppInstallResult {
+            ok: false,
+            cancelled: false,
+            reboot_recommended: false,
+            message_en: format!(
+                "Microsoft installer exited with code {other}. Try clicking 'Or download in browser' below and running vc_redist.x64.exe manually."
+            ),
+            message_ar: format!(
+                "انتهى مثبّت Microsoft بالرمز ({other}). جرّب خيار «التحميل عبر المتصفح» بالأسفل وشغّل الملف يدوياً."
+            ),
+        },
+    }
+}
+
+pub async fn download_and_install_vcpp() -> Result<VcppInstallResult> {
+    use anyhow::{anyhow, ensure};
+    use futures_util::StreamExt;
+    use std::io::Write;
+
+    let setup_ver = crate::installer::SETUP_VERSION;
+    let client = Client::builder()
+        .user_agent(format!("DukkanSetup/{setup_ver}"))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 6 {
+                return attempt.stop();
+            }
+            let url = attempt.url();
+            if url.scheme() == "https" && url.host_str().is_some_and(is_trusted_vcpp_host) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()?;
+
+    let resp = client
+        .get(VC_REDIST_URL)
+        .send()
+        .await?
+        .error_for_status()?;
+    ensure!(
+        resp.url().scheme() == "https" && resp.url().host_str().is_some_and(is_trusted_vcpp_host),
+        "Refusing Microsoft Visual C++ download from untrusted host: {}",
+        resp.url()
+    );
+    if let Some(len) = resp.content_length() {
+        ensure!(
+            len <= MAX_VCPP_DOWNLOAD_BYTES,
+            "vc_redist.x64.exe exceeds size limit ({len} bytes)"
+        );
+    }
+
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let temp_path = std::env::temp_dir().join(format!(
+        "dukkan-vc_redist-x64-{}-{ms}.exe",
+        std::process::id()
+    ));
+
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = TempCleanup(temp_path.clone());
+
+    {
+        let mut file = std::fs::File::create(&temp_path)?;
+        let mut total: u64 = 0;
+        let mut magic = [0u8; 2];
+        let mut magic_len = 0usize;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = tokio::time::timeout(Duration::from_secs(30), stream.next())
+            .await
+            .map_err(|_| anyhow!("Timed out while downloading vc_redist.x64.exe"))?
+        {
+            let chunk = chunk_res?;
+            total = total.saturating_add(chunk.len() as u64);
+            ensure!(
+                total <= MAX_VCPP_DOWNLOAD_BYTES,
+                "vc_redist.x64.exe exceeded maximum allowed size"
+            );
+            for &b in chunk.iter() {
+                if magic_len < 2 {
+                    magic[magic_len] = b;
+                    magic_len += 1;
+                } else {
+                    break;
+                }
+            }
+            file.write_all(&chunk)?;
+        }
+        file.flush()?;
+        ensure!(
+            magic_len == 2 && &magic == b"MZ",
+            "Downloaded file from Microsoft is not a valid Windows executable"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let path_for_sig = temp_path.clone();
+        let path_for_run = temp_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<VcppInstallResult> {
+            let verify_script = concat!(
+                "$ErrorActionPreference='Stop';",
+                "$sig = Get-AuthenticodeSignature -LiteralPath $env:DKN_VCREDIST;",
+                "$subj = [string]$sig.SignerCertificate.Subject;",
+                "if ($sig.Status -ne 'Valid' -or $subj -notmatch 'Microsoft Corporation') {",
+                "  Write-Output ('INVALID:' + $sig.Status + ':' + $subj);",
+                "  exit 2",
+                "}",
+                "Write-Output 'VALID'"
+            );
+            let verify_out = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    verify_script,
+                ])
+                .env("DKN_VCREDIST", &path_for_sig)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&verify_out.stdout);
+            ensure!(
+                verify_out.status.success() && stdout.trim() == "VALID",
+                "Downloaded vc_redist.x64.exe failed Microsoft Authenticode signature verification"
+            );
+
+            let run_script = concat!(
+                "$ErrorActionPreference='Stop';",
+                "try {",
+                "  $p = Start-Process -FilePath $env:DKN_VCREDIST -ArgumentList '/install','/passive','/norestart' -Verb RunAs -Wait -PassThru;",
+                "  Write-Output ('EXIT:' + $p.ExitCode);",
+                "} catch [System.ComponentModel.Win32Exception] {",
+                "  if ($_.Exception.NativeErrorCode -eq 1223) { Write-Output 'EXIT:1223' } else { throw }",
+                "}"
+            );
+            let run_out = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    run_script,
+                ])
+                .env("DKN_VCREDIST", &path_for_run)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()?;
+            let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+            if let Some(code_str) = run_stdout
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("EXIT:"))
+                && let Ok(code) = code_str.trim().parse::<i32>()
+            {
+                return Ok(classify_vcpp_exit_code(code));
+            }
+            let err_text = String::from_utf8_lossy(&run_out.stderr).trim().to_owned();
+            if err_text.to_ascii_lowercase().contains("canceled by the user") || err_text.contains("1223") {
+                return Ok(classify_vcpp_exit_code(1223));
+            }
+            Ok(classify_vcpp_exit_code(-1))
+        })
+        .await?
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(VcppInstallResult {
+            ok: false,
+            cancelled: false,
+            reboot_recommended: false,
+            message_en: "Microsoft Visual C++ Runtime installation is only supported on Windows.".to_owned(),
+            message_ar: "تثبيت حزمة Microsoft Visual C++ مدعوم على نظام ويندوز فقط.".to_owned(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -91,6 +339,7 @@ pub fn validate_target_filesystem(fs_name: &str) -> CheckItem {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         }
     } else if clean.eq_ignore_ascii_case("NTFS") {
         CheckItem {
@@ -103,6 +352,7 @@ pub fn validate_target_filesystem(fs_name: &str) -> CheckItem {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         }
     } else {
         CheckItem {
@@ -115,6 +365,7 @@ pub fn validate_target_filesystem(fs_name: &str) -> CheckItem {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         }
     }
 }
@@ -139,6 +390,7 @@ pub fn evaluate_disk_gate(
                     action_url: None,
                     action_label_en: None,
                     action_label_ar: None,
+                    action_kind: None,
                 },
             );
         }
@@ -156,6 +408,7 @@ pub fn evaluate_disk_gate(
                     action_url: None,
                     action_label_en: None,
                     action_label_ar: None,
+                    action_kind: None,
                 },
             );
         }
@@ -171,6 +424,7 @@ pub fn evaluate_disk_gate(
                 action_url: None,
                 action_label_en: None,
                 action_label_ar: None,
+                action_kind: None,
             },
         );
     }
@@ -192,6 +446,7 @@ pub fn evaluate_disk_gate(
                 action_url: None,
                 action_label_en: None,
                 action_label_ar: None,
+                action_kind: None,
             },
         )
     } else {
@@ -215,6 +470,7 @@ pub fn evaluate_disk_gate(
                 action_url: None,
                 action_label_en: None,
                 action_label_ar: None,
+                action_kind: None,
             },
         )
     }
@@ -363,6 +619,7 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         }
     } else {
         CheckItem {
@@ -375,6 +632,7 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         }
     };
 
@@ -417,6 +675,7 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         }
     } else {
         CheckItem {
@@ -424,13 +683,14 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
             level: "yellow".to_owned(),
             title_en: "Microsoft Visual C++ Runtime missing (Recommended)".to_owned(),
             title_ar: "حزمة التشغيل (Microsoft Visual C++) ناقصة".to_owned(),
-            detail_en: "Click below to download & run the official Microsoft installer if the game does not open."
+            detail_en: "Click below to automatically download & install the verified Microsoft Runtime package."
                 .to_owned(),
-            detail_ar: "اضغط الزر بالأسفل لتحميل وتثبيت ملف Microsoft الرسمي (يُفضّل تثبيته لضمان عمل اللعبة)."
+            detail_ar: "اضغط الزر بالأسفل لتحميل وتثبيت حزمة التشغيل الرسمية من Microsoft تلقائياً."
                 .to_owned(),
             action_url: Some(VC_REDIST_URL.to_owned()),
-            action_label_en: Some("Download Microsoft Runtime (Official) ↗".to_owned()),
-            action_label_ar: Some("تحميل ملف التشغيل الرسمي من Microsoft ↗".to_owned()),
+            action_label_en: Some("Or download in browser ↗".to_owned()),
+            action_label_ar: Some("أو التحميل عبر المتصفح ↗".to_owned()),
+            action_kind: Some("install_vcpp".to_owned()),
         }
     };
 
@@ -450,6 +710,7 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         },
         std::env::consts::OS.to_owned(),
         CheckItem {
@@ -462,6 +723,7 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         },
     )
 }
@@ -517,6 +779,7 @@ fn detect_gpu_check() -> (CheckItem, String) {
                 action_url: None,
                 action_label_en: None,
                 action_label_ar: None,
+                action_kind: None,
             };
             return (item, gpu_name);
         }
@@ -532,6 +795,7 @@ fn detect_gpu_check() -> (CheckItem, String) {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         };
         (item, gpu_name)
     } else {
@@ -545,6 +809,7 @@ fn detect_gpu_check() -> (CheckItem, String) {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         };
         (item, "Unknown GPU".to_owned())
     }
@@ -563,6 +828,7 @@ fn detect_gpu_check() -> (CheckItem, String) {
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         },
         "Unknown GPU".to_owned(),
     )
@@ -670,6 +936,7 @@ pub async fn run_preflight_checks(
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         }
     } else if mirrors.iter().any(|m| m.reachable) {
         let up = mirrors.iter().filter(|m| m.reachable).count();
@@ -683,6 +950,7 @@ pub async fn run_preflight_checks(
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         }
     } else {
         CheckItem {
@@ -697,6 +965,7 @@ pub async fn run_preflight_checks(
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
+            action_kind: None,
         }
     };
 
@@ -784,5 +1053,34 @@ mod tests {
         assert_eq!(rep.filesystem, "FAT32");
         assert!(rep.checks.iter().any(|c| c.id == "filesystem" && c.level == "red"));
         assert!(rep.checks.iter().any(|c| c.id == "disk_space" && c.level == "red"));
+    }
+
+    #[test]
+    fn vcpp_host_allowlist_and_exit_codes_behave_safely() {
+        assert!(is_trusted_vcpp_host("aka.ms"));
+        assert!(is_trusted_vcpp_host("download.visualstudio.microsoft.com"));
+        assert!(is_trusted_vcpp_host("download.microsoft.com"));
+        assert!(is_trusted_vcpp_host("go.microsoft.com"));
+        assert!(!is_trusted_vcpp_host("aka.ms.evil.com"));
+        assert!(!is_trusted_vcpp_host("evil.example"));
+        assert!(!is_trusted_vcpp_host(""));
+
+        let ok = classify_vcpp_exit_code(0);
+        assert!(ok.ok && !ok.cancelled && !ok.reboot_recommended);
+
+        let reboot = classify_vcpp_exit_code(3010);
+        assert!(reboot.ok && reboot.reboot_recommended);
+
+        let newer = classify_vcpp_exit_code(1638);
+        assert!(newer.ok && !newer.cancelled);
+
+        let cancel1 = classify_vcpp_exit_code(1602);
+        let cancel2 = classify_vcpp_exit_code(1223);
+        assert!(!cancel1.ok && cancel1.cancelled);
+        assert!(!cancel2.ok && cancel2.cancelled);
+
+        let fail = classify_vcpp_exit_code(1603);
+        assert!(!fail.ok && !fail.cancelled);
+        assert!(fail.message_en.contains("1603"));
     }
 }

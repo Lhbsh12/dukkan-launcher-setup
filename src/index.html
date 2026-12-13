@@ -13,7 +13,7 @@
         <img src="assets/logo.png" alt="Dukkan Games" width="40" height="44">
         <div>
           <strong data-i18n="appTitle">Dukkan Port Setup</strong>
-          <span class="version-pill" id="setup-version-badge">v1.1.3</span>
+          <span class="version-pill" id="setup-version-badge">v1.1.4</span>
         </div>
       </div>
 
@@ -123,6 +123,10 @@
         </div>
 
         <div id="preflight-list" class="check-list" role="status" aria-live="polite"></div>
+
+        <div class="status-box" id="preflight-status" role="status" aria-live="polite" hidden>
+          <p id="preflight-status-text"></p>
+        </div>
 
         <div class="screen-actions">
           <button type="button" class="btn btn-muted" data-prev="2" data-i18n="btnBack">Back</button>
@@ -257,6 +261,7 @@
           <p id="data-status-text"></p>
           <div class="button-wrap">
             <button type="button" class="btn btn-primary" id="btn-data-continue-inline" hidden data-i18n="btnContinue">Continue</button>
+            <button type="button" class="btn btn-primary" id="btn-data-update-setup" hidden data-i18n="btnDownloadLatestSetup">Download Latest DukkanSetup.exe ↗</button>
             <button type="button" class="btn btn-whatsapp" id="btn-data-whatsapp" hidden data-i18n="btnContactWhatsApp">Message WhatsApp Support ↗</button>
           </div>
         </div>

@@ -1975,3 +1975,114 @@ async fn initial_wizard_state_preserves_saved_and_legacy_game_path_and_async_has
         .unwrap();
     assert_eq!(aborted, None);
 }
+
+#[tokio::test]
+async fn telemetry_sends_signed_receipt_header_and_repair_enforces_min_client_version() {
+    use dukkan_setup::{
+        activation::ActivationReceipt,
+        telemetry::{TelemetryReport, send_telemetry_with_receipt},
+    };
+    use std::sync::Mutex;
+
+    // 1. Verify send_telemetry_with_receipt sends x-dukkan-receipt header matching ActivationReceipt JSON
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_headers);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let cap = Arc::clone(&cap_clone);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                cap.lock().unwrap().push(req);
+                let _ = s
+                    .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                    .await;
+            });
+        }
+    });
+
+    let receipt = ActivationReceipt {
+        version: Some(1),
+        code_prefix: "DKN-ABCD".to_owned(),
+        machine_hash: "a".repeat(64),
+        activated_at: "2026-12-13T10:00:00.000Z".to_owned(),
+        issued_at: Some("2026-12-13T10:00:00.000Z".to_owned()),
+        signature: "c".repeat(64),
+    };
+    let ok = send_telemetry_with_receipt(
+        &Client::new(),
+        &format!("http://127.0.0.1:{port}"),
+        &TelemetryReport {
+            game_id: "dukkan-game-data".to_owned(),
+            app_version: "1.1.4".to_owned(),
+            data_version: Some("2026.12.1".to_owned()),
+            host_used: "cdn.dukkangames.com".to_owned(),
+            bytes_downloaded: 1024,
+            mirror_switches: 0,
+            retry_count: 0,
+            verify_result: "ok".to_owned(),
+            degradation_step: 1,
+            os_summary: Some("Win11 x64".to_owned()),
+        },
+        Some(&receipt),
+    )
+    .await;
+    srv.abort();
+    assert!(ok);
+    let reqs = captured_headers.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let header_line = reqs[0]
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("x-dukkan-receipt:"))
+        .expect("x-dukkan-receipt header must be sent");
+    let encoded_hdr = header_line.split_once(':').unwrap().1.trim();
+    assert_eq!(
+        encoded_hdr,
+        dukkan_setup::telemetry::encode_receipt_header(&receipt).unwrap()
+    );
+
+    // 2. Verify verify_and_repair(..., refetch_missing=true) reports update_required when minClientVersion is higher
+    let payload = deterministic_bytes(77, 1024);
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.9".to_owned(),
+        total_bytes: payload.len() as u64,
+        min_client_version: "99.0.0".to_owned(),
+        files: vec![ManifestFile {
+            path: "bin/core.bin".to_owned(),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+            critical: true,
+            mirrors: vec![ManifestMirror {
+                url: "https://cdn.dukkangames.com/data/2026.12.9/bin/core.bin".to_owned(),
+                priority: 1,
+            }],
+        }],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = DownloaderConfig {
+        current_client_version: "1.1.4".to_owned(),
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+    let rep = verify_and_repair(&Client::new(), &manifest, &kp.pub_raw, dest.path(), &cfg, true, None, |_| {})
+        .await
+        .unwrap();
+    assert!(!rep.ok);
+    assert!(rep.update_required);
+    assert!(rep.message_en.contains("99.0.0"));
+    assert!(rep.message_ar.contains("99.0.0"));
+    assert!(!dest.path().join("download-state.json").exists());
+}

@@ -98,5 +98,10 @@
   "pasteNoCode": "No Dukkan code found in your clipboard — copy your DKN-XXXX-XXXX-XXXX code from WhatsApp first, then click Paste Code.",
   "pasteFailed": "Clipboard couldn't be read — click the box and press Ctrl+V to paste.",
   "launchingPort": "Opening Dukkan Port…",
-  "portLaunchedOk": "Dukkan Port opened! You can safely close this setup window now."
+  "portLaunchedOk": "Dukkan Port opened! You can safely close this setup window now.",
+  "btnInstallVcpp": "Install Microsoft Runtime Now",
+  "btnOpenVcppBrowser": "Or download in browser ↗",
+  "vcppInstalling": "Downloading & verifying official Microsoft Runtime — click Yes if Windows asks for permission…",
+  "btnDownloadLatestSetup": "Download Latest DukkanSetup.exe ↗",
+  "setupUpdateRequired": "A newer setup wizard is required (current v{current}, minimum v{required}). Click below to download the latest DukkanSetup.exe."
 }
