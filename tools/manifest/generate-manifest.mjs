@@ -5,7 +5,7 @@ import { generateManifestV2, loadPrivateKeyPem } from './manifest-lib.mjs';
 
 export function parseGenerateArgs(argv) {
   const args = {
-    gameId: 'dukkan-game-data',
+    gameId: 'gta-vi',
     dataVersion: '2026.12.1',
     minClientVersion: '1.0.0',
     out: 'data-manifest.json',
@@ -38,7 +38,7 @@ export async function runGenerateManifest(argv = process.argv.slice(2)) {
   const args = parseGenerateArgs(argv);
   if (args.help) {
     console.log(
-      'Usage: node tools/manifest/generate-manifest.mjs --dir <game-data-dir> [--out data-manifest.json] [--game-id dukkan-game-data] [--data-version 2026.12.1] [--min-client-version 1.0.0] [--primary-base-url URL] [--fallback-base-url URL]... [--optional-prefix path]... [--key path.pem] [--dry-run]'
+      'Usage: node tools/manifest/generate-manifest.mjs --dir <game-data-dir> [--out data-manifest.json] [--game-id gta-vi] [--data-version 2026.12.1] [--min-client-version 1.0.0] [--primary-base-url URL] [--fallback-base-url URL]... [--optional-prefix path]... [--key path.pem] [--dry-run]'
     );
     return null;
   }

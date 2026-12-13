@@ -6,7 +6,7 @@ import { validateRelativePath, validateVersionToken } from './manifest-lib.mjs';
 
 export function parseUploadArchiveArgs(argv) {
   const args = {
-    identifier: 'dukkan-game-data-2026-12-1',
+    identifier: 'gta-vi-2026-12-1',
     dataVersion: '2026.12.1',
     dryRun: false
   };
