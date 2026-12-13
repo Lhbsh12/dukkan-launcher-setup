@@ -84,16 +84,62 @@ struct ActivateErrResponse {
     code: String,
 }
 
-pub fn normalize_activation_code(raw: &str) -> Option<(String, String)> {
+fn map_digit_char(c: char) -> char {
+    match c {
+        '\u{0660}'..='\u{0669}' => char::from_u32(('0' as u32) + (c as u32 - 0x0660)).unwrap_or(c),
+        '\u{06F0}'..='\u{06F9}' => char::from_u32(('0' as u32) + (c as u32 - 0x06F0)).unwrap_or(c),
+        _ => c,
+    }
+}
+
+fn is_ignorable_code_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '-' | '\u{2010}'..='\u{2015}'
+                | '\u{2212}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn contains_ambiguous_chars(raw: &str) -> bool {
     let cleaned: String = raw
         .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(map_digit_char)
+        .filter(|c| !is_ignorable_code_char(*c))
         .map(|c| c.to_ascii_uppercase())
         .collect();
-    if cleaned.len() != 15 || !cleaned.starts_with("DKN") {
+    let body = cleaned.strip_prefix("DKN").unwrap_or(&cleaned);
+    body.chars().any(|c| matches!(c, '0' | 'O' | '1' | 'I' | 'L'))
+}
+
+pub fn normalize_activation_code(raw: &str) -> Option<(String, String)> {
+    // Convert Arabic-Indic digits and strip whitespace, dashes, and invisible WhatsApp BiDi marks.
+    let cleaned: String = raw
+        .chars()
+        .map(map_digit_char)
+        .filter(|c| !is_ignorable_code_char(*c))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+
+    // Support direct entry as well as pasting a larger WhatsApp message containing DKN-XXXX-XXXX-XXXX.
+    let candidate = if cleaned.len() == 15 && cleaned.starts_with("DKN") {
+        cleaned.as_str()
+    } else if let Some(idx) = cleaned.find("DKN") {
+        let slice = &cleaned[idx..];
+        if slice.len() >= 15 {
+            &slice[..15]
+        } else {
+            return None;
+        }
+    } else {
         return None;
-    }
-    let body = &cleaned[3..];
+    };
+
+    let body = &candidate[3..];
     if !body.chars().all(|c| CODE_ALPHABET.contains(c)) {
         return None;
     }
@@ -130,13 +176,20 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("Creating temp file in {}", parent.display()))?;
     std::io::Write::write_all(&mut tmp, bytes)?;
     tmp.as_file().sync_all()?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    match tmp.persist(path) {
+        Ok(_) => Ok(()),
+        Err(persist_err) => {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            persist_err
+                .file
+                .persist(path)
+                .map_err(|e| e.error)
+                .with_context(|| format!("Persisting {}", path.display()))?;
+            Ok(())
+        }
     }
-    tmp.persist(path)
-        .map_err(|e| e.error)
-        .with_context(|| format!("Persisting {}", path.display()))?;
-    Ok(())
 }
 
 pub fn load_cached_activation(cache_path: &Path, current_machine_hash: &str) -> Option<CachedActivation> {
@@ -182,6 +235,7 @@ pub async fn activate_code_with_api(
     gpu_summary: &str,
 ) -> ActivationResult {
     let Some((formatted, prefix)) = normalize_activation_code(raw_code) else {
+        let has_ambiguous = contains_ambiguous_chars(raw_code);
         return ActivationResult {
             ok: false,
             status: "invalid_code".to_owned(),
@@ -191,8 +245,18 @@ pub async fn activate_code_with_api(
             whatsapp_url: Some(WHATSAPP_SUPPORT_BASE.to_owned()),
             release: None,
             receipt: None,
-            message_en: "Invalid code format. Expected DKN-XXXX-XXXX-XXXX.".to_owned(),
-            message_ar: "صيغة كود التفعيل غير صحيحة. الصيغة المطلوبة: DKN-XXXX-XXXX-XXXX.".to_owned(),
+            message_en: if has_ambiguous {
+                "Invalid character in code — Dukkan codes never use 0, O, 1, I, or L. Try copying & pasting directly from WhatsApp."
+                    .to_owned()
+            } else {
+                "Invalid code format. Paste the full code like DKN-XXXX-XXXX-XXXX.".to_owned()
+            },
+            message_ar: if has_ambiguous {
+                "الكود يحتوي على حرف غير صحيح — أكواد دكّان لا تحتوي أبداً على (0 أو O أو 1 أو I أو L). جرّب نسخه ولصقه مباشرة من واتساب."
+                    .to_owned()
+            } else {
+                "صيغة الكود غير مكتملة. الصق الكود كاملاً بالشكل: DKN-XXXX-XXXX-XXXX.".to_owned()
+            },
         };
     };
 
@@ -382,8 +446,14 @@ mod tests {
             normalize_activation_code(" dkn abcd 2345 efgh "),
             Some(("DKN-ABCD-2345-EFGH".to_owned(), "DKN-ABCD".to_owned()))
         );
+        // Handles Arabic-Indic digits, Unicode dashes, BiDi marks, and pasted WhatsApp text
+        assert_eq!(
+            normalize_activation_code("كود التفعيل:\u{200F} DKN–ABCD—٢٣٤٥−EFGH\u{200E}"),
+            Some(("DKN-ABCD-2345-EFGH".to_owned(), "DKN-ABCD".to_owned()))
+        );
         // Reject ambiguous 0/O/1/I/L
         assert_eq!(normalize_activation_code("DKN-O1IL-2345-ABCD"), None);
+        assert!(contains_ambiguous_chars("DKN-0O1I-2345-ABCD"));
         assert_eq!(normalize_activation_code("DKN-SHORT"), None);
     }
 

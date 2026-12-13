@@ -15,13 +15,13 @@ import { runGenerateManifest } from '../manifest/generate-manifest.mjs';
 
 const SETUP_ROOT = resolve('.');
 const WEBSITE_ROOT = resolve('C:/DUKKAN/Website');
-const WHISKEY_ROOT = resolve('C:/DUKKAN/dukkan-whiskey');
+const PORT_ROOT = resolve('C:/DUKKAN/dukkan-port');
 const KEYS_DIR = resolve('C:/DUKKAN/Private-Data/launcher-keys');
 
 const ADMIN_KEY = 'e2e-supervisor-admin-key-32-chars!!';
 const SIGNING_SECRET = 'e2e-launcher-receipt-secret-32-ch!!';
-const WHISKEY_EXE = join(WHISKEY_ROOT, 'launcher', 'src-tauri', 'target', 'release', 'larp-launcher.exe');
-const WHISKEY_KEY = join(KEYS_DIR, 'whiskey-release.key');
+const PORT_EXE = join(PORT_ROOT, 'launcher', 'src-tauri', 'target', 'release', 'larp-launcher.exe');
+const PORT_KEY = join(KEYS_DIR, 'whiskey-release.key');
 const MANIFEST_KEY = join(KEYS_DIR, 'manifest-signing.key');
 
 function sha256File(p) {
@@ -82,7 +82,7 @@ function createWebsiteD1Env() {
     DB,
     ORDERS_ADMIN_KEY: ADMIN_KEY,
     LAUNCHER_SIGNING_SECRET: SIGNING_SECRET,
-    LAUNCHER_RELEASE_REPO: 'Lhbsh12/dukkan-whiskey',
+    LAUNCHER_RELEASE_REPO: 'Lhbsh12/dukkan-port',
     LAUNCHER_MIN_VERSION: '0.1.1'
   };
 }
@@ -179,8 +179,8 @@ async function runDriver(driverExe, args) {
 }
 
 async function main() {
-  assert.ok(existsSync(WHISKEY_EXE), `Missing Phase 2 binary at ${WHISKEY_EXE}`);
-  assert.ok(existsSync(WHISKEY_KEY), `Missing Whiskey signing key at ${WHISKEY_KEY}`);
+  assert.ok(existsSync(PORT_EXE), `Missing Phase 2 binary at ${PORT_EXE}`);
+  assert.ok(existsSync(PORT_KEY), `Missing Dukkan Port signing key at ${PORT_KEY}`);
   assert.ok(existsSync(MANIFEST_KEY), `Missing manifest signing key at ${MANIFEST_KEY}`);
 
   console.log('[E2E] Building Rust e2e_driver binary...');
@@ -248,7 +248,7 @@ async function main() {
     const apiBase = await listenServer(apiServer);
     console.log(`[E2E] Website Loopback API listening at ${apiBase}`);
 
-    // 2. Real signed dukkan-whiskey-win64.zip package on Loopback GitHub Release API
+    // 2. Real signed dukkan-port-win64.zip package on Loopback GitHub Release API
     const ghStage = join(work, 'gh-stage');
     const ghDist = join(work, 'gh-dist');
     mkdirSync(ghStage, { recursive: true });
@@ -256,18 +256,18 @@ async function main() {
     execFileSync('powershell.exe', [
       '-NoProfile',
       '-Command',
-      `Copy-Item '${WHISKEY_EXE}' '${join(ghStage, 'whiskey-launcher.exe')}'; Copy-Item '${join(WHISKEY_ROOT, 'LICENSE')}' '${join(ghStage, 'LICENSE')}'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory('${ghStage}', '${join(ghDist, 'dukkan-whiskey-win64.zip')}')`
+      `Copy-Item '${PORT_EXE}' '${join(ghStage, 'whiskey-launcher.exe')}'; Copy-Item '${join(PORT_ROOT, 'LICENSE')}' '${join(ghStage, 'LICENSE')}'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory('${ghStage}', '${join(ghDist, 'dukkan-port-win64.zip')}')`
     ]);
-    const zipHash = sha256File(join(ghDist, 'dukkan-whiskey-win64.zip'));
+    const zipHash = sha256File(join(ghDist, 'dukkan-port-win64.zip'));
     const sumsPath = join(ghDist, 'SHA256SUMS.txt');
-    writeFileSync(sumsPath, `${zipHash}  dukkan-whiskey-win64.zip\n`, 'utf8');
+    writeFileSync(sumsPath, `# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.3\n${zipHash}  dukkan-port-win64.zip\n`, 'utf8');
     execFileSync(
       process.execPath,
       [
-        join(WHISKEY_ROOT, 'scripts', 'sign-ed25519.mjs'),
+        join(PORT_ROOT, 'scripts', 'sign-ed25519.mjs'),
         '--input', sumsPath,
         '--output', `${sumsPath}.sig`,
-        '--key', WHISKEY_KEY
+        '--key', PORT_KEY
       ],
       { stdio: 'pipe' }
     );
@@ -276,11 +276,11 @@ async function main() {
     let ghBase = '';
     const ghServer = createServer((req, res) => {
       const u = new URL(req.url, ghBase);
-      if (u.pathname === '/repos/Lhbsh12/dukkan-whiskey/releases/latest') {
+      if (u.pathname === '/repos/Lhbsh12/dukkan-port/releases/latest') {
         const meta = {
-          tag_name: 'v0.1.1-dukkan.1',
+          tag_name: 'v0.1.1-dukkan.3',
           assets: [
-            { name: 'dukkan-whiskey-win64.zip', browser_download_url: `${ghBase}/dl/dukkan-whiskey-win64.zip`, size: statSync(join(ghAssetsDir, 'dukkan-whiskey-win64.zip')).size },
+            { name: 'dukkan-port-win64.zip', browser_download_url: `${ghBase}/dl/dukkan-port-win64.zip`, size: statSync(join(ghAssetsDir, 'dukkan-port-win64.zip')).size },
             { name: 'SHA256SUMS.txt', browser_download_url: `${ghBase}/dl/SHA256SUMS.txt`, size: statSync(sumsPath).size },
             { name: 'SHA256SUMS.txt.sig', browser_download_url: `${ghBase}/dl/SHA256SUMS.txt.sig`, size: statSync(`${sumsPath}.sig`).size }
           ]
@@ -404,25 +404,25 @@ async function main() {
     assert.equal(a2Ok.ok, true);
     console.log('[E2E] 6. PC #2 activation after reset -> 200 OK');
 
-    // B + C: Verified Whiskey install + Arabic config.json
-    const whiskeyInstallDir = join(work, 'WhiskeyApp');
-    const whiskeyCfgPath = join(whiskeyInstallDir, 'config.json');
+    // B + C: Verified Dukkan Port install + Arabic config.json
+    const portInstallDir = join(work, 'PortApp');
+    const portCfgPath = join(portInstallDir, 'config.json');
     const downloadDir = join(work, 'GameDataResumed');
     const installed = await runDriver(driverExe, [
-      'install-whiskey',
+      'install-port',
       '--github-api', ghBase,
-      '--repo', 'Lhbsh12/dukkan-whiskey',
-      '--install-dir', whiskeyInstallDir,
-      '--config', whiskeyCfgPath,
+      '--repo', 'Lhbsh12/dukkan-port',
+      '--install-dir', portInstallDir,
+      '--config', portCfgPath,
       '--lang', 'ar',
       '--game-path', downloadDir
     ]);
     assert.equal(installed.verifiedEd25519, true);
-    assert.ok(existsSync(join(whiskeyInstallDir, 'whiskey-launcher.exe')));
-    const cfgObj = JSON.parse(readFileSync(whiskeyCfgPath, 'utf8'));
+    assert.ok(existsSync(join(portInstallDir, 'whiskey-launcher.exe')));
+    const cfgObj = JSON.parse(readFileSync(portCfgPath, 'utf8'));
     assert.equal(cfgObj.language, 'ar');
     assert.equal(cfgObj.gamePath, downloadDir);
-    console.log('[E2E] 7. Verified Ed25519+SHA-256 Dukkan Whiskey install + config.json (ar + gamePath)');
+    console.log('[E2E] 7. Verified Ed25519+SHA-256 Dukkan Port install + config.json (ar + gamePath)');
 
     // D1: Mid-download kill + resume (files sorted lexicographically: assets/dlc/extras.pak = 16384B, assets/world.pak = 49152B, bin/engine.bin = 40960B)
     const paused = await runDriver(driverExe, [
@@ -519,7 +519,7 @@ async function main() {
     assert.ok(telemetryRows.some((r) => r.verify_result === 'repaired'));
     console.log(`[E2E] 13. Verified ${telemetryRows.length} anonymized telemetry rows in D1 SQLite schema`);
 
-    // Step 14: Verify Whiskey EN config preservation + signed SHA256SUMS.txt Ed25519 parity
+    // Step 14: Verify Dukkan Port EN config preservation + signed SHA256SUMS.txt Ed25519 parity
     const pubRaw = readFileSync(join(KEYS_DIR, 'whiskey-release.pub'));
     const spki = createPublicKey({
       key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pubRaw]),
@@ -529,18 +529,18 @@ async function main() {
     const sigHex = readFileSync(`${sumsPath}.sig`, 'utf8').trim();
     assert.equal(verify(null, readFileSync(sumsPath), spki, Buffer.from(sigHex, 'hex')), true);
     const reinstallEn = await runDriver(driverExe, [
-      'install-whiskey',
+      'install-port',
       '--github-api', ghBase,
-      '--repo', 'Lhbsh12/dukkan-whiskey',
-      '--install-dir', whiskeyInstallDir,
-      '--config', whiskeyCfgPath,
+      '--repo', 'Lhbsh12/dukkan-port',
+      '--install-dir', portInstallDir,
+      '--config', portCfgPath,
       '--lang', 'en'
     ]);
     assert.equal(reinstallEn.verifiedEd25519, true);
-    const cfgAfter = JSON.parse(readFileSync(whiskeyCfgPath, 'utf8'));
+    const cfgAfter = JSON.parse(readFileSync(portCfgPath, 'utf8'));
     assert.equal(cfgAfter.language, 'en');
     assert.equal(cfgAfter.gamePath, downloadDir);
-    console.log('[E2E] 14. Verified Whiskey EN/AR config.json preservation and signed update parity');
+    console.log('[E2E] 14. Verified Dukkan Port EN/AR config.json preservation and signed update parity');
 
     console.log('E2E_ALL_PASSED');
   } finally {

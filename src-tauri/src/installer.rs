@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -17,16 +17,16 @@ use zip::ZipArchive;
 
 use crate::activation::atomic_write_bytes;
 
-pub const DEFAULT_WHISKEY_REPO: &str = "Lhbsh12/dukkan-whiskey";
-pub const WHISKEY_ASSET_NAME: &str = "dukkan-whiskey-win64.zip";
+pub const DEFAULT_PORT_REPO: &str = "Lhbsh12/dukkan-port";
+pub const PORT_ASSET_NAME: &str = "dukkan-port-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
 pub const SETUP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const WHISKEY_RELEASE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/whiskey-release.pub");
+pub const PORT_RELEASE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/dukkan-port-release.pub");
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WhiskeyConfig {
+pub struct PortConfig {
     pub language: String,
     pub game_path: String,
 }
@@ -41,7 +41,7 @@ pub struct InstallProgress {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WhiskeyInstallResult {
+pub struct PortInstallResult {
     pub version: String,
     pub install_dir: String,
     pub launcher_exe: String,
@@ -73,19 +73,30 @@ struct GitHubAssetApi {
     size: u64,
 }
 
-pub fn default_whiskey_install_dir() -> PathBuf {
+pub fn default_port_install_dir() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir);
-    base.join("DukkanGames").join("Whiskey")
+    base.join("DukkanGames").join("Port")
 }
 
-pub fn default_whiskey_config_path() -> PathBuf {
-    if let Some(override_path) = env::var_os("DUKKAN_WHISKEY_CONFIG").filter(|v| !v.is_empty()) {
+pub fn default_port_config_path() -> PathBuf {
+    if let Some(override_path) = env::var_os("DUKKAN_PORT_CONFIG")
+        .or_else(|| env::var_os("DUKKAN_WHISKEY_CONFIG"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(override_path);
     }
-    default_whiskey_install_dir().join("config.json")
+    default_port_install_dir().join("config.json")
+}
+
+pub fn legacy_whiskey_config_path() -> PathBuf {
+    let base = env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    base.join("DukkanGames").join("Whiskey").join("config.json")
 }
 
 pub fn default_game_data_dir() -> PathBuf {
@@ -96,7 +107,7 @@ pub fn default_game_data_dir() -> PathBuf {
     base.join("DukkanGames").join("GameData")
 }
 
-pub fn normalize_whiskey_language(raw: &str) -> String {
+pub fn normalize_port_language(raw: &str) -> String {
     if raw.trim().to_ascii_lowercase().starts_with("ar") {
         "ar".to_owned()
     } else {
@@ -104,25 +115,35 @@ pub fn normalize_whiskey_language(raw: &str) -> String {
     }
 }
 
-pub fn save_whiskey_config(
+pub fn detect_installed_port(install_dir: &Path) -> Option<PathBuf> {
+    for candidate in ["whiskey-launcher.exe", "larp-launcher.exe", "DukkanPort.exe"] {
+        let p = install_dir.join(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn save_port_config(
     config_path: &Path,
     language: Option<&str>,
     game_path: Option<&str>,
-) -> Result<WhiskeyConfig> {
+) -> Result<PortConfig> {
     let mut current = match fs::read(config_path) {
-        Ok(bytes) => serde_json::from_slice::<WhiskeyConfig>(&bytes).unwrap_or(WhiskeyConfig {
+        Ok(bytes) => serde_json::from_slice::<PortConfig>(&bytes).unwrap_or(PortConfig {
             language: "en".to_owned(),
             game_path: String::new(),
         }),
-        Err(_) => WhiskeyConfig {
+        Err(_) => PortConfig {
             language: "en".to_owned(),
             game_path: String::new(),
         },
     };
     if let Some(lang) = language {
-        current.language = normalize_whiskey_language(lang);
+        current.language = normalize_port_language(lang);
     } else {
-        current.language = normalize_whiskey_language(&current.language);
+        current.language = normalize_port_language(&current.language);
     }
     if let Some(path) = game_path {
         current.game_path = path.trim().to_owned();
@@ -205,6 +226,17 @@ pub fn check_min_client_version(current: &str, min_required: &str) -> Result<Cli
     })
 }
 
+fn validate_asset_url(url_str: &str, allow_local_http: bool) -> Result<()> {
+    let parsed = reqwest::Url::parse(url_str).with_context(|| format!("Invalid asset URL: {url_str}"))?;
+    let host = parsed.host_str().unwrap_or("");
+    let is_local = allow_local_http && parsed.scheme() == "http" && matches!(host, "127.0.0.1" | "localhost");
+    ensure!(
+        parsed.scheme() == "https" || is_local,
+        "Refusing insecure non-HTTPS release download URL: {url_str}"
+    );
+    Ok(())
+}
+
 async fn download_resumable_file<F>(
     client: &Client,
     url: &str,
@@ -231,13 +263,15 @@ where
         }
     }
 
-    let mut req = client.get(url).timeout(Duration::from_secs(60));
+    let mut req = client
+        .get(url)
+        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"));
     if existing > 0 {
         req = req.header("Range", format!("bytes={existing}-"));
     }
-    let resp = req
-        .send()
+    let resp = tokio::time::timeout(Duration::from_secs(30), req.send())
         .await
+        .map_err(|_| anyhow!("Timed out connecting to {url}"))?
         .with_context(|| format!("Downloading {url}"))?;
     let status = resp.status();
 
@@ -267,7 +301,10 @@ where
     };
 
     let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
+    while let Some(chunk_res) = tokio::time::timeout(Duration::from_secs(30), stream.next())
+        .await
+        .map_err(|_| anyhow!("Download stalled while receiving {url}"))?
+    {
         let chunk = chunk_res.context("Reading installer stream chunk")?;
         file.write_all(&chunk)?;
         written = written.saturating_add(chunk.len() as u64);
@@ -314,7 +351,7 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        // Preserve existing user config.json if re-installing/updating over existing Whiskey directory
+        // Preserve existing user config.json if re-installing/updating over existing Dukkan Port directory
         if enclosed == Path::new("config.json") && out_path.exists() {
             continue;
         }
@@ -326,7 +363,7 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
 }
 
 fn find_launcher_executable(install_dir: &Path, extracted: &[PathBuf]) -> PathBuf {
-    for candidate in ["whiskey-launcher.exe", "larp-launcher.exe", "DukkanWhiskey.exe"] {
+    for candidate in ["whiskey-launcher.exe", "larp-launcher.exe", "DukkanPort.exe"] {
         let direct = install_dir.join(candidate);
         if direct.is_file() {
             return direct;
@@ -344,7 +381,7 @@ fn find_launcher_executable(install_dir: &Path, extracted: &[PathBuf]) -> PathBu
     {
         return any_exe.clone();
     }
-    install_dir.join("larp-launcher.exe")
+    install_dir.join("whiskey-launcher.exe")
 }
 
 #[cfg(windows)]
@@ -360,7 +397,7 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
         shortcut_paths.push(
             PathBuf::from(user_profile)
                 .join("Desktop")
-                .join("Dukkan Whiskey.lnk"),
+                .join("Dukkan Port.lnk"),
         );
     }
     if !app_data.is_empty() {
@@ -371,7 +408,7 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
                 .join("Start Menu")
                 .join("Programs")
                 .join("Dukkan Games")
-                .join("Dukkan Whiskey.lnk"),
+                .join("Dukkan Port.lnk"),
         );
     }
 
@@ -413,7 +450,7 @@ pub fn create_windows_shortcuts(_launcher_exe: &Path) -> Result<Vec<String>> {
     Ok(Vec::new())
 }
 
-pub async fn install_verified_whiskey<F>(
+pub async fn install_verified_port<F>(
     client: &Client,
     github_api_base: &str,
     repo: &str,
@@ -424,7 +461,7 @@ pub async fn install_verified_whiskey<F>(
     public_key: &[u8; 32],
     create_shortcuts_flag: bool,
     mut on_progress: F,
-) -> Result<WhiskeyInstallResult>
+) -> Result<PortInstallResult>
 where
     F: FnMut(InstallProgress),
 {
@@ -433,6 +470,9 @@ where
         !clean_repo.is_empty() && clean_repo.contains('/'),
         "Invalid GitHub repository slug: {clean_repo}"
     );
+    let allow_local_http = reqwest::Url::parse(github_api_base)
+        .ok()
+        .is_some_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost")));
     let url = format!(
         "{}/repos/{}/releases/latest",
         github_api_base.trim_end_matches('/'),
@@ -462,8 +502,8 @@ where
     let zip_asset = release
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(WHISKEY_ASSET_NAME))
-        .ok_or_else(|| anyhow!("Release {} missing {WHISKEY_ASSET_NAME}", release.tag_name))?;
+        .find(|a| a.name.eq_ignore_ascii_case(PORT_ASSET_NAME))
+        .ok_or_else(|| anyhow!("Release {} missing {PORT_ASSET_NAME}", release.tag_name))?;
     let sums_asset = release
         .assets
         .iter()
@@ -475,6 +515,10 @@ where
         .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME))
         .ok_or_else(|| anyhow!("Release {} missing {CHECKSUMS_SIG_NAME}", release.tag_name))?;
 
+    validate_asset_url(&sums_asset.browser_download_url, allow_local_http)?;
+    validate_asset_url(&sig_asset.browser_download_url, allow_local_http)?;
+    validate_asset_url(&zip_asset.browser_download_url, allow_local_http)?;
+
     on_progress(InstallProgress {
         stage: "verifying_signature".to_owned(),
         bytes_downloaded: 0,
@@ -483,6 +527,7 @@ where
 
     let sums_bytes = client
         .get(&sums_asset.browser_download_url)
+        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
         .timeout(Duration::from_secs(15))
         .send()
         .await?
@@ -491,6 +536,7 @@ where
         .await?;
     let sig_bytes = client
         .get(&sig_asset.browser_download_url)
+        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
         .timeout(Duration::from_secs(15))
         .send()
         .await?
@@ -500,34 +546,51 @@ where
 
     verify_checksums_ed25519(&sums_bytes, &sig_bytes, public_key)?;
     let sums_text = std::str::from_utf8(&sums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
-    let expected_zip_sha = extract_checksum_for_asset(sums_text, WHISKEY_ASSET_NAME)?;
+    let expected_zip_sha = extract_checksum_for_asset(sums_text, PORT_ASSET_NAME)?;
 
     fs::create_dir_all(install_dir)?;
-    let part_zip = install_dir.join(".tmp-dukkan-whiskey-win64.zip.part");
-    download_resumable_file(
-        client,
-        &zip_asset.browser_download_url,
-        &part_zip,
-        if zip_asset.size > 0 { Some(zip_asset.size) } else { None },
-        "downloading_whiskey",
-        &mut on_progress,
-    )
-    .await?;
+    let sha_tag = &expected_zip_sha[..16];
+    let part_zip = install_dir.join(format!(".tmp-dukkan-port-{sha_tag}.zip.part"));
 
-    on_progress(InstallProgress {
-        stage: "verifying_archive".to_owned(),
-        bytes_downloaded: zip_asset.size,
-        total_bytes: zip_asset.size,
-    });
+    let mut actual_zip_sha = String::new();
+    for attempt in 0..2 {
+        download_resumable_file(
+            client,
+            &zip_asset.browser_download_url,
+            &part_zip,
+            if zip_asset.size > 0 { Some(zip_asset.size) } else { None },
+            "downloading_port",
+            &mut on_progress,
+        )
+        .await?;
 
-    let actual_zip_sha = sha256_file_hex(&part_zip)?;
-    if actual_zip_sha != expected_zip_sha {
+        on_progress(InstallProgress {
+            stage: "verifying_archive".to_owned(),
+            bytes_downloaded: zip_asset.size,
+            total_bytes: zip_asset.size,
+        });
+
+        actual_zip_sha = sha256_file_hex(&part_zip)?;
+        if actual_zip_sha == expected_zip_sha {
+            break;
+        }
+
         let quarantine_dir = install_dir.join(".quarantine");
         let _ = fs::create_dir_all(&quarantine_dir);
-        let _ = fs::rename(&part_zip, quarantine_dir.join("bad-whiskey-win64.zip.part"));
-        bail!(
-            "Downloaded ZIP SHA-256 mismatch (expected {expected_zip_sha}, got {actual_zip_sha}); quarantined corrupt package"
-        );
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let qdest = quarantine_dir.join(format!("{ts}-bad-dukkan-port-win64.zip.part"));
+        if fs::rename(&part_zip, &qdest).is_err() {
+            let _ = fs::copy(&part_zip, &qdest);
+            let _ = fs::remove_file(&part_zip);
+        }
+        if attempt == 1 {
+            bail!(
+                "Downloaded ZIP SHA-256 mismatch (expected {expected_zip_sha}, got {actual_zip_sha}); quarantined corrupt package"
+            );
+        }
     }
 
     on_progress(InstallProgress {
@@ -540,7 +603,7 @@ where
     let _ = fs::remove_file(&part_zip);
 
     let launcher_exe = find_launcher_executable(install_dir, &extracted);
-    save_whiskey_config(config_path, Some(language), game_path)?;
+    save_port_config(config_path, Some(language), game_path)?;
 
     let shortcuts_created = if create_shortcuts_flag {
         create_windows_shortcuts(&launcher_exe).unwrap_or_default()
@@ -554,7 +617,7 @@ where
         total_bytes: zip_asset.size,
     });
 
-    Ok(WhiskeyInstallResult {
+    Ok(PortInstallResult {
         version: release.tag_name,
         install_dir: install_dir.to_string_lossy().into_owned(),
         launcher_exe: launcher_exe.to_string_lossy().into_owned(),
@@ -572,18 +635,18 @@ mod tests {
 
     #[test]
     fn checksum_parser_and_config_roundtrip() {
-        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dukkan-whiskey-win64.zip\n";
-        let found = extract_checksum_for_asset(sums, WHISKEY_ASSET_NAME).unwrap();
+        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dukkan-port-win64.zip\n";
+        let found = extract_checksum_for_asset(sums, PORT_ASSET_NAME).unwrap();
         assert_eq!(found, "a".repeat(64));
 
         let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("Whiskey").join("config.json");
-        let saved = save_whiskey_config(&cfg_path, Some("ar-JO"), Some(r"D:\Games\Dukkan")).unwrap();
+        let cfg_path = dir.path().join("Port").join("config.json");
+        let saved = save_port_config(&cfg_path, Some("ar-JO"), Some(r"D:\Games\Dukkan")).unwrap();
         assert_eq!(saved.language, "ar");
         assert_eq!(saved.game_path, r"D:\Games\Dukkan");
 
         // Updating only language preserves gamePath
-        let saved2 = save_whiskey_config(&cfg_path, Some("en"), None).unwrap();
+        let saved2 = save_port_config(&cfg_path, Some("en"), None).unwrap();
         assert_eq!(saved2.language, "en");
         assert_eq!(saved2.game_path, r"D:\Games\Dukkan");
     }

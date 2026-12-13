@@ -1,6 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
-    println!("cargo:rerun-if-changed=keys/whiskey-release.pub");
+    println!("cargo:rerun-if-changed=keys/dukkan-port-release.pub");
     println!("cargo:rerun-if-changed=keys/manifest-signing.pub");
     println!("cargo:rerun-if-env-changed=DUKKAN_SETUP_API_BASE");
     let api_base = std::env::var("DUKKAN_SETUP_API_BASE")

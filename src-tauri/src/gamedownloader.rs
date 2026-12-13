@@ -450,14 +450,16 @@ pub fn parse_and_verify_manifest(raw_json: &str, public_key: &[u8; 32]) -> Resul
     Ok(manifest)
 }
 
-pub async fn fetch_verified_manifest(
+pub async fn fetch_verified_manifest_with_timeout(
     client: &Client,
     manifest_url: &str,
     public_key: &[u8; 32],
+    timeout: Duration,
 ) -> Result<GameManifestV2> {
     let body = client
         .get(manifest_url)
-        .timeout(Duration::from_secs(20))
+        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+        .timeout(timeout)
         .send()
         .await
         .with_context(|| format!("Fetching manifest from {manifest_url}"))?
@@ -466,6 +468,39 @@ pub async fn fetch_verified_manifest(
         .text()
         .await?;
     parse_and_verify_manifest(&body, public_key)
+}
+
+pub async fn fetch_verified_manifest(
+    client: &Client,
+    manifest_url: &str,
+    public_key: &[u8; 32],
+) -> Result<GameManifestV2> {
+    fetch_verified_manifest_with_timeout(client, manifest_url, public_key, Duration::from_secs(20)).await
+}
+
+/// Fast non-hashing estimate of bytes already committed on disk (safe for 200 GB preflight checks).
+pub fn estimate_committed_bytes(manifest: &GameManifestV2, target_dir: &Path) -> u64 {
+    let jpath = journal_path(target_dir);
+    let existing = fs::read(&jpath)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<DownloadStateJournal>(&b).ok())
+        .filter(|j| j.game_id == manifest.game_id && j.roots_hash == manifest.roots_hash);
+
+    let mut total = 0u64;
+    for mf in &manifest.files {
+        if let Ok(final_path) = safe_join(target_dir, &mf.path) {
+            if let Ok(meta) = fs::metadata(&final_path) {
+                if meta.len() == mf.size {
+                    total = total.saturating_add(mf.size);
+                    continue;
+                }
+            }
+        }
+        if let Some(entry) = existing.as_ref().and_then(|j| j.files.get(&mf.path)) {
+            total = total.saturating_add(entry.bytes_committed.min(mf.size));
+        }
+    }
+    total
 }
 
 fn journal_path(target_dir: &Path) -> PathBuf {
@@ -504,11 +539,14 @@ pub fn load_or_init_journal(
         if entry.chunk_size == 0 {
             entry.chunk_size = chunk_size;
         }
-        // Check if final target already exists with matching hash
+        // Fast-path: if journal already recorded Verified and size matches, skip expensive re-hash here
+        // (full SHA-256 verification still runs in download_single_file_resumable & verify_and_repair).
         if let Ok(final_path) = safe_join(target_dir, &mf.path) {
             if let Ok(meta) = fs::metadata(&final_path) {
                 if meta.len() == mf.size {
-                    if let Ok(actual) = sha256_file_hex(&final_path) {
+                    if entry.status == FileJournalStatus::Verified {
+                        entry.bytes_committed = mf.size;
+                    } else if let Ok(actual) = sha256_file_hex(&final_path) {
                         if actual == mf.sha256 {
                             entry.status = FileJournalStatus::Verified;
                             entry.bytes_committed = mf.size;
@@ -727,16 +765,19 @@ where
 
             let req_start = chunk_start + chunk_offset;
             let req_end_incl = chunk_end_excl - 1;
-            let resp_res = client
-                .get(&mirror.url)
-                .header("Range", format!("bytes={req_start}-{req_end_incl}"))
-                .timeout(cfg.request_timeout)
-                .send()
-                .await;
+            let resp_res = tokio::time::timeout(
+                cfg.request_timeout,
+                client
+                    .get(&mirror.url)
+                    .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+                    .header("Range", format!("bytes={req_start}-{req_end_incl}"))
+                    .send(),
+            )
+            .await;
 
             let resp = match resp_res {
-                Ok(r) if r.status().as_u16() == 206 || r.status().is_success() => r,
-                Ok(r) => {
+                Ok(Ok(r)) if r.status().as_u16() == 206 || r.status().is_success() => r,
+                Ok(Ok(r)) => {
                     let status_u16 = r.status().as_u16();
                     let mut guard = shared.lock().await;
                     let tripped = guard.pool.record_failure(&host_key);
@@ -745,7 +786,7 @@ where
                     }
                     continue;
                 }
-                Err(_) => {
+                Ok(Err(_)) | Err(_) => {
                     let mut guard = shared.lock().await;
                     let tripped = guard.pool.record_failure(&host_key);
                     if tripped {
@@ -757,13 +798,25 @@ where
 
             let is_full_body_fallback = resp.status().as_u16() == 200 && req_start > 0;
             let mut stream = resp.bytes_stream();
-            if is_full_body_fallback {
-                chunk_offset = 0;
-            }
 
             let mut stream_err = false;
-            let mut stream_position = chunk_start + chunk_offset;
-            while let Some(next_item) = stream.next().await {
+            // If server ignored Range and returned 200 OK, its stream begins at byte 0.
+            let mut stream_position = if is_full_body_fallback { 0u64 } else { req_start };
+            let mut bytes_since_journal = 0u64;
+            let mut last_journal_at = Instant::now();
+            let mut last_progress_at = Instant::now() - Duration::from_secs(1);
+
+            loop {
+                let next_res = tokio::time::timeout(cfg.request_timeout, stream.next()).await;
+                let Some(next_item) = (match next_res {
+                    Ok(opt) => opt,
+                    Err(_) => {
+                        stream_err = true;
+                        break;
+                    }
+                }) else {
+                    break;
+                };
                 if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
                     let mut guard = shared.lock().await;
                     let _ = guard.pfile.flush();
@@ -800,6 +853,13 @@ where
 
                         let written_now = write_slice.len() as u64;
                         let write_pos = chunk_start + chunk_offset;
+                        bytes_since_journal = bytes_since_journal.saturating_add(written_now);
+                        let should_persist = bytes_since_journal >= 1024 * 1024
+                            || last_journal_at.elapsed() >= Duration::from_millis(1500);
+                        let should_emit = should_persist
+                            || last_progress_at.elapsed() >= Duration::from_millis(150)
+                            || (chunk_offset + written_now) >= chunk_total_len;
+
                         {
                             let mut guard = shared.lock().await;
                             guard
@@ -816,10 +876,6 @@ where
                                     ChunkTransferError::NetworkOrServer(wrapped.to_string())
                                 }
                             })?;
-                            guard
-                                .pfile
-                                .flush()
-                                .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
 
                             chunk_offset += written_now;
                             stream_position += written_now;
@@ -839,17 +895,27 @@ where
                                     .sum::<u64>()
                                     .saturating_add(entry.chunk_progress.values().copied().sum::<u64>());
                             }
-                            let _ = save_journal(target_dir, guard.journal);
-                            let committed = journal_committed_bytes(guard.journal);
-                            (guard.on_progress)(DownloadProgressEvent {
-                                current_file: mf.path.clone(),
-                                files_done,
-                                files_total,
-                                bytes_done: committed,
-                                total_bytes: total_manifest_bytes,
-                                active_host: host_key.clone(),
-                                stage: "downloading".to_owned(),
-                            });
+
+                            if should_persist {
+                                let _ = guard.pfile.flush();
+                                let _ = save_journal(target_dir, guard.journal);
+                                bytes_since_journal = 0;
+                                last_journal_at = Instant::now();
+                            }
+
+                            if should_emit {
+                                let committed = journal_committed_bytes(guard.journal);
+                                (guard.on_progress)(DownloadProgressEvent {
+                                    current_file: mf.path.clone(),
+                                    files_done,
+                                    files_total,
+                                    bytes_done: committed,
+                                    total_bytes: total_manifest_bytes,
+                                    active_host: host_key.clone(),
+                                    stage: "downloading".to_owned(),
+                                });
+                                last_progress_at = Instant::now();
+                            }
                         }
 
                         if chunk_offset >= chunk_total_len {
@@ -866,6 +932,7 @@ where
             if !stream_err && chunk_offset >= chunk_total_len {
                 host_succeeded = true;
                 let mut guard = shared.lock().await;
+                let _ = guard.pfile.flush();
                 guard.pool.record_success(&host_key);
                 if !guard.last_host_used.is_empty()
                     && *guard.last_host_used != mirror.url
@@ -896,7 +963,10 @@ where
                 chunk_done = true;
                 break;
             } else {
+                // Persist any partial mid-chunk progress before retrying or switching mirror
                 let mut guard = shared.lock().await;
+                let _ = guard.pfile.flush();
+                let _ = save_journal(target_dir, guard.journal);
                 let _ = guard.pool.record_failure(&host_key);
             }
         }
@@ -1475,6 +1545,7 @@ pub async fn verify_and_repair<F>(
     target_dir: &Path,
     cfg: &DownloaderConfig,
     refetch_missing: bool,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: F,
 ) -> Result<VerifyRepairReport>
 where
@@ -1497,6 +1568,10 @@ where
 
     let total_files = manifest.files.len();
     for (idx, mf) in manifest.files.iter().enumerate() {
+        if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+            missing_unrepaired += total_files.saturating_sub(idx);
+            break;
+        }
         let was_deferred = journal
             .files
             .get(&mf.path)
@@ -1539,7 +1614,7 @@ where
                     cfg,
                     &mut pool,
                     &mut journal,
-                    None,
+                    cancel_flag,
                     idx,
                     total_files,
                     manifest.total_bytes,

@@ -20,8 +20,9 @@ use crate::{
         MANIFEST_PUBLIC_KEY, OfflineBundleInfo, VerifyRepairReport, detect_offline_bundle,
     },
     installer::{
-        DEFAULT_WHISKEY_REPO, SETUP_VERSION, default_game_data_dir, default_whiskey_config_path,
-        default_whiskey_install_dir, normalize_whiskey_language,
+        DEFAULT_PORT_REPO, SETUP_VERSION, default_game_data_dir, default_port_config_path,
+        default_port_install_dir, detect_installed_port, legacy_whiskey_config_path,
+        normalize_port_language,
     },
 };
 
@@ -45,8 +46,9 @@ pub struct InitialWizardState {
     pub detected_locale: String,
     pub setup_version: String,
     pub default_api_base: String,
-    pub default_whiskey_repo: String,
-    pub default_whiskey_dir: String,
+    pub default_port_repo: String,
+    pub default_port_dir: String,
+    pub is_port_installed: bool,
     pub default_game_data_dir: String,
     pub default_manifest_url: String,
     pub has_cached_activation: bool,
@@ -146,12 +148,14 @@ pub fn exe_directory() -> PathBuf {
 }
 
 pub fn build_initial_wizard_state() -> InitialWizardState {
-    let config_path = default_whiskey_config_path();
+    let config_path = default_port_config_path();
     let mut detected_locale = detect_windows_locale();
-    if let Ok(bytes) = std::fs::read(&config_path) {
+    let cfg_bytes = std::fs::read(&config_path)
+        .or_else(|_| std::fs::read(legacy_whiskey_config_path()));
+    if let Ok(bytes) = cfg_bytes {
         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             if let Some(lang) = val.get("language").and_then(|v| v.as_str()) {
-                detected_locale = normalize_whiskey_language(lang);
+                detected_locale = normalize_port_language(lang);
             }
         }
     }
@@ -161,20 +165,30 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
         .and_then(|fp| load_cached_activation(&default_activation_cache_path(), &fp.machine_hash));
 
     let offline_bundle = detect_offline_bundle(&exe_directory(), MANIFEST_PUBLIC_KEY);
+    let port_dir = default_port_install_dir();
+    let is_port_installed = detect_installed_port(&port_dir).is_some();
 
     InitialWizardState {
         detected_locale,
         setup_version: SETUP_VERSION.to_owned(),
         default_api_base: DEFAULT_API_BASE.to_owned(),
-        default_whiskey_repo: DEFAULT_WHISKEY_REPO.to_owned(),
-        default_whiskey_dir: default_whiskey_install_dir().to_string_lossy().into_owned(),
+        default_port_repo: DEFAULT_PORT_REPO.to_owned(),
+        default_port_dir: port_dir.to_string_lossy().into_owned(),
+        is_port_installed,
         default_game_data_dir: default_game_data_dir().to_string_lossy().into_owned(),
         // Section 8 Owner Fill-In: update default hosted manifest URL if using a custom R2/CDN hostname.
         default_manifest_url: "https://cdn.dukkangames.com/data/data-manifest.json".to_owned(),
         has_cached_activation: cached.is_some(),
         cached_code_prefix: cached.as_ref().map(|c| c.code_prefix.clone()),
         cached_activated_at: cached.as_ref().map(|c| c.activated_at.clone()),
-        cached_release_repo: cached.as_ref().map(|c| c.release.repo.clone()),
+        cached_release_repo: cached.as_ref().map(|c| {
+            // Upgrade legacy cached repo pointers automatically to dukkan-port
+            if c.release.repo.eq_ignore_ascii_case("Lhbsh12/dukkan-whiskey") {
+                DEFAULT_PORT_REPO.to_owned()
+            } else {
+                c.release.repo.clone()
+            }
+        }),
         offline_bundle,
     }
 }

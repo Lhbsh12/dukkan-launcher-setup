@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::Result;
+use futures_util::future::join_all;
 use reqwest::Client;
 use serde::Serialize;
 
@@ -40,6 +41,8 @@ pub struct CheckItem {
     pub detail_en: String,
     pub detail_ar: String,
     pub action_url: Option<String>,
+    pub action_label_en: Option<String>,
+    pub action_label_ar: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -79,33 +82,39 @@ pub fn validate_target_filesystem(fs_name: &str) -> CheckItem {
         CheckItem {
             id: "filesystem".to_owned(),
             level: "red".to_owned(),
-            title_en: format!("Drive uses {clean} (unsupported)"),
-            title_ar: format!("القرص يعمل بنظام {clean} غير المدعوم"),
-            detail_en: "FAT32 has a 4 GB file-size limit and cannot store large game files. Choose an NTFS drive or reformat to NTFS."
+            title_en: format!("Drive format {clean} is not supported"),
+            title_ar: format!("هذا القرص يعمل بنظام {clean} ولا يصلح للعبة"),
+            detail_en: "FAT32 cannot store files bigger than 4 GB. Click 'Change Drive' above and pick a normal Windows NTFS drive (like C: or D:)."
                 .to_owned(),
-            detail_ar: "نظام الملفات FAT32 لا يدعم ملفات تتجاوز 4 غيغابايت. اختر قرصاً بنظام NTFS أو حوّل القرص إلى NTFS."
+            detail_ar: "نظام FAT32 لا يدعم الملفات التي تتجاوز 4 غيغابايت. اضغط «تغيير القرص» بالأعلى واختر قرصاً عادياً بنظام NTFS (مثل C أو D)."
                 .to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         }
     } else if clean.eq_ignore_ascii_case("NTFS") {
         CheckItem {
             id: "filesystem".to_owned(),
             level: "green".to_owned(),
-            title_en: "Filesystem: NTFS".to_owned(),
-            title_ar: "نظام الملفات: NTFS".to_owned(),
-            detail_en: "Supports large game files without the 4 GB FAT32 limit.".to_owned(),
-            detail_ar: "يدعم الملفات الكبيرة بدون حد 4 غيغابايت.".to_owned(),
+            title_en: "Drive Format: Ready (NTFS)".to_owned(),
+            title_ar: "نظام القرص: جاهز (NTFS)".to_owned(),
+            detail_en: "Supports large game files smoothly.".to_owned(),
+            detail_ar: "يدعم ملفات اللعبة الكبيرة بدون أي مشاكل.".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         }
     } else {
         CheckItem {
             id: "filesystem".to_owned(),
             level: "yellow".to_owned(),
-            title_en: format!("Filesystem: {clean} (NTFS recommended)"),
-            title_ar: format!("نظام الملفات: {clean} (يُفضّل NTFS)"),
-            detail_en: "Target partition is not NTFS. NTFS is recommended for best compatibility.".to_owned(),
-            detail_ar: "القسم المختار ليس NTFS؛ يُنصح باستخدام قرص NTFS لأفضل توافقية.".to_owned(),
+            title_en: format!("Drive format: {clean} (NTFS recommended)"),
+            title_ar: format!("نظام القرص: {clean} (يُفضّل NTFS)"),
+            detail_en: "This drive is not NTFS. You can continue, or choose a normal NTFS drive for best results.".to_owned(),
+            detail_ar: "هذا القرص ليس NTFS؛ يمكنك المتابعة أو اختيار قرص NTFS عادي لأفضل استقرار.".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         }
     }
 }
@@ -125,15 +134,21 @@ pub fn evaluate_disk_gate(
             CheckItem {
                 id: "disk_space".to_owned(),
                 level: "green".to_owned(),
-                title_en: format!("Free space: {avail_gb:.2} GB available"),
-                title_ar: format!("المساحة المتوفرة: {avail_gb:.2} غيغابايت"),
-                detail_en: format!(
-                    "Needs {need_gb:.2} GB remaining (manifest + 10% safety headroom, journal-aware)."
-                ),
-                detail_ar: format!(
-                    "المطلوب المتبقي: {need_gb:.2} غيغابايت (حجم البيانات + هامش أمان 10% مع احتساب الملفات المحمّلة)."
-                ),
+                title_en: format!("Free Space: {avail_gb:.1} GB available"),
+                title_ar: format!("المساحة المتوفرة: {avail_gb:.1} غيغابايت"),
+                detail_en: if remaining_needed > 0 {
+                    format!("Enough room for the game ({need_gb:.1} GB needed).")
+                } else {
+                    "Plenty of free space on this drive.".to_owned()
+                },
+                detail_ar: if remaining_needed > 0 {
+                    format!("المساحة كافية لتثبيت اللعبة (المطلوب {need_gb:.1} غيغابايت).")
+                } else {
+                    "المساحة المتوفرة على هذا القرص مناسبة.".to_owned()
+                },
                 action_url: None,
+                action_label_en: None,
+                action_label_ar: None,
             },
         )
     } else {
@@ -146,15 +161,17 @@ pub fn evaluate_disk_gate(
             CheckItem {
                 id: "disk_space".to_owned(),
                 level: "red".to_owned(),
-                title_en: format!("Not enough free space (need {need_gb:.2} GB, free {avail_gb:.2} GB)"),
-                title_ar: format!("المساحة الحرة غير كافية (المطلوب {need_gb:.2} غيغابايت، المتاح {avail_gb:.2} غيغابايت)"),
+                title_en: format!("Not enough space (need {need_gb:.1} GB, free {avail_gb:.1} GB)"),
+                title_ar: format!("المساحة غير كافية (المطلوب {need_gb:.1} غيغابايت، المتوفر {avail_gb:.1} غيغابايت)"),
                 detail_en: format!(
-                    "Free up at least {deficit_gb:.2} GB on the target drive or choose another NTFS drive."
+                    "Free up at least {deficit_gb:.2} GB on this drive, or click 'Change Drive' to pick another drive."
                 ),
                 detail_ar: format!(
-                    "يرجى توفير مساحة إضافية لا تقل عن {deficit_gb:.2} غيغابايت على القرص المختار أو اختيار قرص آخر."
+                    "يرجى توفير {deficit_gb:.2} غيغابايت إضافية أو الضغط على «تغيير القرص» لاختيار قرص فيه مساحة أكبر."
                 ),
                 action_url: None,
+                action_label_en: None,
+                action_label_ar: None,
             },
         )
     }
@@ -296,21 +313,25 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
         CheckItem {
             id: "os".to_owned(),
             level: "green".to_owned(),
-            title_en: format!("OS: {os_summary}"),
-            title_ar: format!("نظام التشغيل: {os_summary}"),
-            detail_en: "Supported 64-bit Windows version.".to_owned(),
-            detail_ar: "إصدار ويندوز 64 بت مدعوم.".to_owned(),
+            title_en: format!("Windows: {os_summary}"),
+            title_ar: format!("نظام ويندوز: {os_summary}"),
+            detail_en: "Your Windows version is supported.".to_owned(),
+            detail_ar: "إصدار ويندوز على جهازك مدعوم بالكامل.".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         }
     } else {
         CheckItem {
             id: "os".to_owned(),
             level: "red".to_owned(),
-            title_en: format!("Unsupported OS: {os_summary}"),
-            title_ar: format!("نظام تشغيل غير مدعوم: {os_summary}"),
+            title_en: format!("Unsupported Windows: {os_summary}"),
+            title_ar: format!("نظام ويندوز غير مدعوم: {os_summary}"),
             detail_en: "Windows 10 or Windows 11 (64-bit) is required.".to_owned(),
             detail_ar: "يتطلب ويندوز 10 أو ويندوز 11 بنواة 64 بت.".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         }
     };
 
@@ -346,21 +367,27 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
         CheckItem {
             id: "vcpp".to_owned(),
             level: "green".to_owned(),
-            title_en: "Visual C++ 2015–2022 x64 Runtime installed".to_owned(),
-            title_ar: "حزمة Visual C++ 2015–2022 x64 مثبّتة".to_owned(),
-            detail_en: "Required C++ runtime libraries are present.".to_owned(),
-            detail_ar: "مكتبات التشغيل المطلوبة متوفرة.".to_owned(),
+            title_en: "Microsoft Visual C++ Runtime: Installed".to_owned(),
+            title_ar: "حزمة التشغيل (Microsoft Visual C++): مثبّتة".to_owned(),
+            detail_en: "All required Windows libraries are ready.".to_owned(),
+            detail_ar: "جميع مكتبات التشغيل المطلوبة موجودة.".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         }
     } else {
         CheckItem {
             id: "vcpp".to_owned(),
             level: "yellow".to_owned(),
-            title_en: "Visual C++ x64 Runtime missing".to_owned(),
-            title_ar: "حزمة Visual C++ x64 غير مثبّتة".to_owned(),
-            detail_en: "Install Microsoft VC++ Redistributable (x64) if the launcher fails to boot.".to_owned(),
-            detail_ar: "يُفضّل تثبيت حزمة Microsoft VC++ (x64) لضمان تشغيل المشغل بسلاسة.".to_owned(),
+            title_en: "Microsoft Visual C++ Runtime missing (Recommended)".to_owned(),
+            title_ar: "حزمة التشغيل (Microsoft Visual C++) ناقصة".to_owned(),
+            detail_en: "Click below to download & run the official Microsoft installer if the game does not open."
+                .to_owned(),
+            detail_ar: "اضغط الزر بالأسفل لتحميل وتثبيت ملف Microsoft الرسمي (يُفضّل تثبيته لضمان عمل اللعبة)."
+                .to_owned(),
             action_url: Some(VC_REDIST_URL.to_owned()),
+            action_label_en: Some("Download Microsoft Runtime (Official) ↗".to_owned()),
+            action_label_ar: Some("تحميل ملف التشغيل الرسمي من Microsoft ↗".to_owned()),
         }
     };
 
@@ -378,6 +405,8 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
             detail_en: "OK".to_owned(),
             detail_ar: "جيد".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         },
         std::env::consts::OS.to_owned(),
         CheckItem {
@@ -388,6 +417,8 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
             detail_en: "OK".to_owned(),
             detail_ar: "جيد".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         },
     )
 }
@@ -436,35 +467,41 @@ fn detect_gpu_check() -> (CheckItem, String) {
             let item = CheckItem {
                 id: "gpu".to_owned(),
                 level: "green".to_owned(),
-                title_en: format!("GPU (DXGI/D3D12): {gpu_name}"),
-                title_ar: format!("بطاقة الرسوميات: {gpu_name}"),
-                detail_en: "Compatible hardware GPU detected.".to_owned(),
-                detail_ar: "تم التعرف على بطاقة رسوميات متوافقة.".to_owned(),
+                title_en: format!("Graphics Card: {gpu_name}"),
+                title_ar: format!("كرت الشاشة: {gpu_name}"),
+                detail_en: "Compatible graphics card detected.".to_owned(),
+                detail_ar: "كرت الشاشة على جهازك متوافق وجاهز.".to_owned(),
                 action_url: None,
+                action_label_en: None,
+                action_label_ar: None,
             };
             return (item, gpu_name);
         }
         let item = CheckItem {
             id: "gpu".to_owned(),
             level: "yellow".to_owned(),
-            title_en: format!("GPU detected: {gpu_name}"),
-            title_ar: format!("تم العثور على بطاقة: {gpu_name}"),
-            detail_en: "NVIDIA RTX GPU is recommended for ray-tracing/whiskey enhancements; non-blocking warning."
+            title_en: format!("Graphics Card: {gpu_name}"),
+            title_ar: format!("كرت الشاشة: {gpu_name}"),
+            detail_en: "NVIDIA RTX is recommended for best performance with Dukkan Port, but you can still continue."
                 .to_owned(),
-            detail_ar: "يُفضّل وجود بطاقة NVIDIA RTX لأفضل أداء؛ يمكنك المتابعة مع هذا التحذير."
+            detail_ar: "يُفضّل كرت شاشة NVIDIA RTX لأفضل أداء مع دكّان بورت، ويمكنك المتابعة بشكل طبيعي."
                 .to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         };
         (item, gpu_name)
     } else {
         let item = CheckItem {
             id: "gpu".to_owned(),
             level: "yellow".to_owned(),
-            title_en: "No hardware DXGI adapter reported".to_owned(),
-            title_ar: "لم يتم رصد بطاقة رسوميات DXGI عتادية".to_owned(),
-            detail_en: "Ensure GPU drivers are installed (non-blocking warning).".to_owned(),
-            detail_ar: "تأكد من تثبيت تعريف بطاقة الشاشة (تحذير غير مانع).".to_owned(),
+            title_en: "Graphics card driver check".to_owned(),
+            title_ar: "فحص تعريف كرت الشاشة".to_owned(),
+            detail_en: "Make sure your graphics driver is up to date. You can still continue.".to_owned(),
+            detail_ar: "تأكد من تحديث تعريف كرت الشاشة. يمكنك المتابعة الآن.".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         };
         (item, "Unknown GPU".to_owned())
     }
@@ -481,68 +518,76 @@ fn detect_gpu_check() -> (CheckItem, String) {
             detail_en: "Non-blocking warning.".to_owned(),
             detail_ar: "تحذير غير مانع.".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         },
         "Unknown GPU".to_owned(),
     )
 }
 
+pub fn collect_os_gpu_summary() -> (String, String) {
+    let (_, os_summary, _) = detect_os_and_vcpp();
+    let (_, gpu_summary) = detect_gpu_check();
+    (os_summary, gpu_summary)
+}
+
 pub async fn probe_mirrors(client: &Client, probe_urls: &[String]) -> Vec<MirrorProbeResult> {
-    let mut results = Vec::new();
-    for url_str in probe_urls {
-        let host = reqwest::Url::parse(url_str)
-            .ok()
-            .and_then(|u| u.host_str().map(|s| s.to_owned()))
-            .unwrap_or_else(|| url_str.clone());
-        let started = Instant::now();
-        let res = client
-            .head(url_str)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
+    let futures = probe_urls.iter().map(|url_str| {
+        let url_owned = url_str.clone();
+        async move {
+            let host = reqwest::Url::parse(&url_owned)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_owned()))
+                .unwrap_or_else(|| url_owned.clone());
+            let started = Instant::now();
+            let res = client
+                .head(&url_owned)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await;
 
-        let final_res = match res {
-            Ok(resp) if resp.status().as_u16() == 405 => {
-                client
-                    .get(url_str)
-                    .header("Range", "bytes=0-0")
-                    .timeout(Duration::from_secs(5))
-                    .send()
-                    .await
-            }
-            other => other,
-        };
+            let final_res = match res {
+                Ok(resp) if resp.status().as_u16() == 405 => {
+                    client
+                        .get(&url_owned)
+                        .header("Range", "bytes=0-0")
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                }
+                other => other,
+            };
 
-        let elapsed = started.elapsed().as_millis() as u64;
-        match final_res {
-            Ok(r) => {
-                let code = r.status().as_u16();
-                let ok = r.status().is_success() || code == 206;
-                results.push(MirrorProbeResult {
+            let elapsed = started.elapsed().as_millis() as u64;
+            match final_res {
+                Ok(r) => {
+                    let code = r.status().as_u16();
+                    let ok = r.status().is_success() || code == 206;
+                    MirrorProbeResult {
+                        host,
+                        probe_url: url_owned,
+                        reachable: ok,
+                        status_code: Some(code),
+                        latency_ms: elapsed,
+                        detail: if ok {
+                            format!("HTTP {code} ({elapsed} ms)")
+                        } else {
+                            format!("HTTP {code} unavailable")
+                        },
+                    }
+                }
+                Err(err) => MirrorProbeResult {
                     host,
-                    probe_url: url_str.clone(),
-                    reachable: ok,
-                    status_code: Some(code),
-                    latency_ms: elapsed,
-                    detail: if ok {
-                        format!("HTTP {code} ({elapsed} ms)")
-                    } else {
-                        format!("HTTP {code} unavailable")
-                    },
-                });
-            }
-            Err(err) => {
-                results.push(MirrorProbeResult {
-                    host,
-                    probe_url: url_str.clone(),
+                    probe_url: url_owned,
                     reachable: false,
                     status_code: None,
                     latency_ms: elapsed,
                     detail: format!("Unreachable: {err}"),
-                });
+                },
             }
         }
-    }
-    results
+    });
+    join_all(futures).await
 }
 
 pub async fn run_preflight_checks(
@@ -573,35 +618,42 @@ pub async fn run_preflight_checks(
         CheckItem {
             id: "mirrors".to_owned(),
             level: "yellow".to_owned(),
-            title_en: "No mirror URLs loaded yet".to_owned(),
-            title_ar: "لم يتم تحميل روابط السيرفرات بعد".to_owned(),
-            detail_en: "Select a signed manifest or use an existing local folder / offline bundle."
+            title_en: "Download servers will connect on Step 5".to_owned(),
+            title_ar: "سيرفرات التحميل جاهزة للاتصال في الخطوة 5".to_owned(),
+            detail_en: "You can download automatically in Step 5 or choose an existing folder on your PC."
                 .to_owned(),
-            detail_ar: "حمّل قائمة البيانات الموقّعة أو استخدم مجلداً محلياً جاهزاً.".to_owned(),
+            detail_ar: "يمكنك التحميل تلقائياً في الخطوة 5 أو اختيار مجلد اللعبة الموجود على جهازك."
+                .to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         }
     } else if mirrors.iter().any(|m| m.reachable) {
         let up = mirrors.iter().filter(|m| m.reachable).count();
         CheckItem {
             id: "mirrors".to_owned(),
             level: "green".to_owned(),
-            title_en: format!("{up}/{} download mirrors reachable", mirrors.len()),
-            title_ar: format!("{up} من {} سيرفرات تحميل متاحة", mirrors.len()),
-            detail_en: "5s HEAD/Range probe succeeded.".to_owned(),
-            detail_ar: "تم التحقق من جاهزية الاتصال بالسيرفرات.".to_owned(),
+            title_en: format!("Download Servers: {up}/{} online", mirrors.len()),
+            title_ar: format!("سيرفرات التحميل: {up} من {} متصلة وجاهزة", mirrors.len()),
+            detail_en: "Fast connection verified.".to_owned(),
+            detail_ar: "تم التحقق من الاتصال بالسيرفرات بنجاح.".to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         }
     } else {
         CheckItem {
             id: "mirrors".to_owned(),
             level: "yellow".to_owned(),
-            title_en: "No mirrors reachable right now".to_owned(),
+            title_en: "Download servers not reachable right now".to_owned(),
             title_ar: "تعذر الوصول إلى سيرفرات التحميل حالياً".to_owned(),
-            detail_en: "You can retry later or use an existing local folder / offline package."
+            detail_en: "You can retry later or select an existing local folder on your PC."
                 .to_owned(),
-            detail_ar: "يمكنك المحاولة لاحقاً أو استخدام مجلد محلي جاهز أو الحزمة المدمجة."
+            detail_ar: "يمكنك المحاولة لاحقاً أو اختيار مجلد محلي جاهز على جهازك."
                 .to_owned(),
             action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
         }
     };
 

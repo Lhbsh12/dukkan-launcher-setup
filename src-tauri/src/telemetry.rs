@@ -28,11 +28,18 @@ pub fn sanitize_host_label(raw: &str) -> String {
             return host.to_ascii_lowercase();
         }
     }
-    trimmed
+    let without_port = trimmed.split(':').next().unwrap_or(trimmed);
+    let clean: String = without_port
+        .to_ascii_lowercase()
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
         .take(120)
-        .collect()
+        .collect();
+    if clean.is_empty() {
+        "unknown".to_owned()
+    } else {
+        clean
+    }
 }
 
 pub async fn send_telemetry(client: &Client, api_base: &str, report: &TelemetryReport) -> bool {
@@ -63,6 +70,8 @@ mod tests {
             sanitize_host_label("https://user:pass@cdn.dukkangames.com:8443/data/file.pak?token=abc"),
             "cdn.dukkangames.com"
         );
+        assert_eq!(sanitize_host_label("127.0.0.1:8080"), "127.0.0.1");
+        assert_eq!(sanitize_host_label("CDN.DukkanGames.COM:443"), "cdn.dukkangames.com");
         assert_eq!(sanitize_host_label("offline-bundle"), "offline-bundle");
     }
 }

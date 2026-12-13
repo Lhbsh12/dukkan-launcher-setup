@@ -18,7 +18,7 @@ use dukkan_setup::{
         ManifestMirror, compute_roots_hash, detect_offline_bundle, download_game_data,
         export_file_checklist, import_offline_bundle, parse_and_verify_manifest, verify_and_repair,
     },
-    installer::{WHISKEY_RELEASE_PUBLIC_KEY, install_verified_whiskey},
+    installer::{PORT_RELEASE_PUBLIC_KEY, install_verified_port},
     preflight::{DiskSpaceProvider, FilesystemChecker},
     telemetry::{TelemetryReport, send_telemetry},
 };
@@ -758,7 +758,7 @@ async fn selective_critical_download_defers_optional_and_verify_fetches_only_def
     crit_log.lock().await.clear();
     opt_log.lock().await.clear();
 
-    let rep = verify_and_repair(&Client::new(), &manifest, &kp.pub_raw, dest.path(), &cfg, true, |_| {})
+    let rep = verify_and_repair(&Client::new(), &manifest, &kp.pub_raw, dest.path(), &cfg, true, None, |_| {})
         .await
         .unwrap();
     srv.abort();
@@ -856,7 +856,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
                     if req.contains("DKN-2345-6789-ABCD") {
                         (
                             "200 OK",
-                            r#"{"ok":true,"activatedAt":"2026-12-13T10:00:00Z","retry":false,"receipt":{"version":1,"codePrefix":"DKN-2345","machineHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","activatedAt":"2026-12-13T10:00:00Z","signature":"sig"},"release":{"repo":"Lhbsh12/dukkan-whiskey","minVersion":"0.1.1"}}"#,
+                            r#"{"ok":true,"activatedAt":"2026-12-13T10:00:00Z","retry":false,"receipt":{"version":1,"codePrefix":"DKN-2345","machineHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","activatedAt":"2026-12-13T10:00:00Z","signature":"sig"},"release":{"repo":"Lhbsh12/dukkan-port","minVersion":"0.1.1"}}"#,
                         )
                     } else if req.contains("DKN-9999-8888-7777") {
                         ("409 Conflict", r#"{"ok":false,"error":"bound_to_other_pc"}"#)
@@ -933,18 +933,22 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     assert_eq!(telemetry_hits.load(Ordering::SeqCst), 1);
     api_srv.abort();
 
-    // 2. Signed Whiskey release installer verification
-    assert_eq!(WHISKEY_RELEASE_PUBLIC_KEY.len(), 32);
+    // 2. Signed Dukkan Port release installer verification
+    assert_eq!(PORT_RELEASE_PUBLIC_KEY.len(), 32);
     let zip_file = tmp.path().join("pkg.zip");
     {
         let f = File::create(&zip_file).unwrap();
         let mut w = zip::ZipWriter::new(f);
-        w.start_file("larp-launcher.exe", SimpleFileOptions::default()).unwrap();
-        w.write_all(b"MZ-MOCK-WHISKEY").unwrap();
+        w.start_file("whiskey-launcher.exe", SimpleFileOptions::default()).unwrap();
+        w.write_all(b"MZ-MOCK-PORT").unwrap();
         w.finish().unwrap();
     }
     let zip_bytes = fs::read(&zip_file).unwrap();
-    let sums = format!("{}  dukkan-whiskey-win64.zip\n", sha256_hex(&zip_bytes)).into_bytes();
+    let expected_zip_sha = sha256_hex(&zip_bytes);
+    let sums = format!(
+        "# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.3\n{expected_zip_sha}  dukkan-port-win64.zip\n"
+    )
+    .into_bytes();
     let kp = TestKeypair::generate();
     let sig = kp.sign_bytes_hex(&sums);
 
@@ -954,7 +958,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     let sig_c = sig.clone();
     let zip_c = zip_bytes.clone();
     let release_json = format!(
-        r#"{{"tag_name":"v0.1.1-dukkan.1","assets":[{{"name":"dukkan-whiskey-win64.zip","browser_download_url":"http://127.0.0.1:{gh_port}/dl/dukkan-whiskey-win64.zip","size":{}}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{gh_port}/dl/SHA256SUMS.txt","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{gh_port}/dl/SHA256SUMS.txt.sig","size":{}}}]}}"#,
+        r#"{{"tag_name":"v0.1.1-dukkan.3","assets":[{{"name":"dukkan-port-win64.zip","browser_download_url":"http://127.0.0.1:{gh_port}/dl/dukkan-port-win64.zip","size":{}}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{gh_port}/dl/SHA256SUMS.txt","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{gh_port}/dl/SHA256SUMS.txt.sig","size":{}}}]}}"#,
         zip_c.len(),
         sums_c.len(),
         sig_c.len()
@@ -972,10 +976,10 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
                 let (ct, body): (&str, Vec<u8>) = match path {
-                    "/repos/Lhbsh12/dukkan-whiskey/releases/latest" => ("application/json", rj.into_bytes()),
+                    "/repos/Lhbsh12/dukkan-port/releases/latest" => ("application/json", rj.into_bytes()),
                     "/dl/SHA256SUMS.txt" => ("text/plain", sb),
                     "/dl/SHA256SUMS.txt.sig" => ("text/plain", sgb),
-                    "/dl/dukkan-whiskey-win64.zip" => ("application/zip", zb),
+                    "/dl/dukkan-port-win64.zip" => ("application/zip", zb),
                     _ => {
                         let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
                         return;
@@ -991,13 +995,18 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
         }
     });
 
-    let whiskey_dir = tmp.path().join("WhiskeyInstall");
-    let cfg_path = whiskey_dir.join("config.json");
-    let installed = install_verified_whiskey(
+    // Seed a corrupt same-size .part file to prove quarantine + automatic fresh retry works!
+    let port_dir = tmp.path().join("PortInstall");
+    fs::create_dir_all(&port_dir).unwrap();
+    let stale_part = port_dir.join(format!(".tmp-dukkan-port-{}.zip.part", &expected_zip_sha[..16]));
+    fs::write(&stale_part, vec![0xFFu8; zip_bytes.len()]).unwrap();
+
+    let cfg_path = port_dir.join("config.json");
+    let installed = install_verified_port(
         &client,
         &format!("http://127.0.0.1:{gh_port}"),
-        "Lhbsh12/dukkan-whiskey",
-        &whiskey_dir,
+        "Lhbsh12/dukkan-port",
+        &port_dir,
         &cfg_path,
         "ar",
         Some(r"D:\Games\Dukkan"),
@@ -1007,8 +1016,9 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     )
     .await
     .unwrap();
-    assert_eq!(installed.version, "v0.1.1-dukkan.1");
-    assert!(whiskey_dir.join("larp-launcher.exe").exists());
+    assert_eq!(installed.version, "v0.1.1-dukkan.3");
+    assert!(port_dir.join("whiskey-launcher.exe").exists());
+    assert!(port_dir.join(".quarantine").is_dir(), "Stale corrupt .part should be quarantined");
     let cfg_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert_eq!(cfg_json["language"], "ar");
     assert_eq!(cfg_json["gamePath"], r"D:\Games\Dukkan");
@@ -1016,10 +1026,10 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     // Wrong public key rejects BEFORE extracting into a fresh folder
     let bad_dir = tmp.path().join("ShouldNotExtract");
     let wrong_kp = TestKeypair::generate();
-    let rej = install_verified_whiskey(
+    let rej = install_verified_port(
         &client,
         &format!("http://127.0.0.1:{gh_port}"),
-        "Lhbsh12/dukkan-whiskey",
+        "Lhbsh12/dukkan-port",
         &bad_dir,
         &bad_dir.join("config.json"),
         "en",
@@ -1030,6 +1040,90 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     )
     .await;
     assert!(rej.is_err());
-    assert!(!bad_dir.join("larp-launcher.exe").exists());
+    assert!(!bad_dir.join("whiskey-launcher.exe").exists());
     gh_srv.abort();
+}
+
+#[tokio::test]
+async fn http_200_non_range_mirror_fallback_downloads_byte_exact_across_multiple_chunks() {
+    // Server ignores Range headers and always responds HTTP 200 OK with full file body.
+    let payload = deterministic_bytes(42, 20 * 1024); // 20 KB across 3 chunks (8 KB each)
+    let payload_c = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let body = payload_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("HEAD ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            });
+        }
+    });
+
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.1".to_owned(),
+        total_bytes: payload.len() as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![ManifestFile {
+            path: "bin/no-range.bin".to_owned(),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+            critical: true,
+            mirrors: vec![ManifestMirror {
+                url: format!("http://127.0.0.1:{port}/no-range.bin"),
+                priority: 1,
+            }],
+        }],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = DownloaderConfig {
+        chunk_size: 8192,
+        max_concurrency: 2,
+        backoff_base: Duration::from_millis(5),
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    let out = download_game_data(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        DownloadMode::Full,
+        &cfg,
+        None,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    srv.abort();
+
+    assert_eq!(out.status, "completed");
+    assert_eq!(fs::read(dest.path().join("bin/no-range.bin")).unwrap(), payload);
 }

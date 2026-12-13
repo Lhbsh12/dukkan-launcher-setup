@@ -3,7 +3,7 @@
   const invoke = core.invoke;
   const listen = event.listen;
 
-  const GUIDE_URL = 'https://dukkangames.com/launcher-guide.html';
+  const GUIDE_URL = 'https://dukkangames.com/launcher-guide';
   const WHATSAPP_BASE = 'https://wa.me/962776473265';
 
   const state = {
@@ -11,12 +11,16 @@
     lang: 'en',
     locales: {},
     activated: false,
+    cachedCodePrefix: null,
     preflightOk: false,
+    lastPreflightReport: null,
+    portInstalled: false,
     dataReady: false,
-    whiskeyRepo: 'Lhbsh12/dukkan-whiskey',
-    whiskeyDir: '',
+    downloadPaused: false,
+    portRepo: 'Lhbsh12/dukkan-port',
+    portDir: '',
     gameDataDir: '',
-    offlineBundleDir: ''
+    offlineBundle: null
   };
 
   async function loadLocales() {
@@ -34,6 +38,79 @@
     return str;
   }
 
+  function setProgress(id, value) {
+    const bar = document.getElementById(id);
+    if (!bar) return;
+    if (value === null || value === undefined) {
+      bar.removeAttribute('value');
+    } else {
+      bar.value = Math.max(0, Math.min(100, Number(value) || 0));
+    }
+  }
+
+  function renderCachedBanner() {
+    if (!state.cachedCodePrefix) return;
+    document.getElementById('cached-activation-banner').hidden = false;
+    document.getElementById('cached-activation-title').textContent = t('cachedTitle');
+    document.getElementById('cached-activation-detail').textContent = t('cachedDetail', {
+      prefix: state.cachedCodePrefix
+    });
+  }
+
+  function renderOfflineBanner() {
+    if (!state.offlineBundle?.found) return;
+    document.getElementById('offline-bundle-banner').hidden = false;
+    document.getElementById('offline-bundle-meta').textContent = t('offlineBundleMeta', {
+      version: state.offlineBundle.dataVersion || '—',
+      count: state.offlineBundle.fileCount || 0
+    });
+  }
+
+  function renderPortInstalledUi() {
+    const banner = document.getElementById('port-already-banner');
+    const installBtn = document.getElementById('btn-install-port');
+    const nextBtn = document.getElementById('btn-s4-next');
+    if (banner) banner.hidden = !state.portInstalled;
+    if (installBtn) {
+      installBtn.textContent = state.portInstalled ? t('btnReinstallPort') : t('btnInstallPort');
+    }
+    if (nextBtn) nextBtn.disabled = !state.portInstalled;
+  }
+
+  function renderPreflightItems(rep) {
+    const list = document.getElementById('preflight-list');
+    if (!list || !rep) return;
+    list.replaceChildren();
+    for (const check of rep.checks) {
+      const row = document.createElement('div');
+      row.className = 'check-item';
+      const info = document.createElement('div');
+      const title = document.createElement('strong');
+      title.textContent = state.lang === 'ar' ? check.titleAr : check.titleEn;
+      const detail = document.createElement('p');
+      detail.textContent = state.lang === 'ar' ? check.detailAr : check.detailEn;
+      info.append(title, detail);
+      if (check.actionUrl) {
+        const act = document.createElement('button');
+        act.type = 'button';
+        act.className = 'link-btn';
+        const friendlyLabel =
+          state.lang === 'ar'
+            ? check.actionLabelAr || check.actionUrl
+            : check.actionLabelEn || check.actionUrl;
+        act.textContent = friendlyLabel;
+        act.addEventListener('click', () => invoke('open_external_url', { url: check.actionUrl }));
+        info.append(act);
+      }
+      const badge = document.createElement('span');
+      badge.className = `badge badge-${check.level}`;
+      badge.textContent =
+        check.level === 'green' ? t('badgeOk') : check.level === 'yellow' ? t('badgeWarn') : t('badgeFail');
+      row.append(info, badge);
+      list.append(row);
+    }
+  }
+
   function applyLanguage(lang) {
     state.lang = lang === 'ar' ? 'ar' : 'en';
     document.documentElement.lang = state.lang;
@@ -47,31 +124,68 @@
     });
     document.getElementById('welcome-lang-ar')?.classList.toggle('is-selected', state.lang === 'ar');
     document.getElementById('welcome-lang-en')?.classList.toggle('is-selected', state.lang === 'en');
+
+    // Re-translate dynamic sections cleanly
+    renderCachedBanner();
+    renderOfflineBanner();
+    renderPortInstalledUi();
+    if (state.lastPreflightReport) renderPreflightItems(state.lastPreflightReport);
+    if (state.downloadPaused) {
+      document.getElementById('btn-start-full').textContent = t('btnResumeDownload');
+    }
     updateFinishSummary();
   }
 
   function renderStepPills() {
     const container = document.getElementById('step-pills');
-    container.innerHTML = '';
+    container.replaceChildren();
     for (let i = 1; i <= 6; i++) {
       const span = document.createElement('span');
       span.className = 'step-pill' + (i === state.step ? ' is-active' : i < state.step ? ' is-done' : '');
       span.textContent = String(i);
-      container.appendChild(span);
+      container.append(span);
     }
   }
 
-  function goToStep(step) {
+  async function goToStep(step) {
     state.step = step;
     document.querySelectorAll('.screen-card').forEach((sec) => {
       sec.hidden = Number(sec.dataset.screen) !== step;
     });
     renderStepPills();
+    if (step === 2) {
+      const inp = document.getElementById('activation-code-input');
+      if (!state.activated && inp) inp.focus();
+    }
     if (step === 3) {
       runPreflight();
     }
+    if (step === 4) {
+      try {
+        const installed = await invoke('check_port_installed', {
+          installDir: state.portDir || null
+        });
+        if (installed) {
+          state.portInstalled = true;
+          renderPortInstalledUi();
+        }
+      } catch {
+        // Non-blocking check
+      }
+    }
     if (step === 6) {
       updateFinishSummary();
+      // Auto-persist language + gamePath immediately so closing setup never loses config!
+      try {
+        await invoke('finalize_port_config', {
+          language: state.lang,
+          gamePath: state.gameDataDir || '',
+          launchNow: false,
+          portDir: state.portDir || null
+        });
+      } catch {
+        // Launch button still reports any config error clearly
+      }
     }
   }
 
@@ -83,119 +197,150 @@
     p.textContent = msg;
   }
 
-  function formatMaskedCode(raw) {
-    let clean = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (clean && !clean.startsWith('DKN')) {
-      clean = 'DKN' + clean.replace(/^DKN/, '');
+  function normalizeArabicDigits(str) {
+    return String(str || '')
+      .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[\u2010-\u2015\u2212]/g, '-')
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '');
+  }
+
+  /**
+   * Smart masked formatter that:
+   * - Never traps backspace on D / DK / DKN
+   * - Extracts DKN-XXXX-XXXX-XXXX cleanly if pasted inside a full WhatsApp message
+   * - Converts Arabic-Indic numerals and Unicode dashes automatically
+   */
+  function formatCodeInput(raw, { isPaste = false } = {}) {
+    const cleaned = normalizeArabicDigits(raw).toUpperCase();
+    if (isPaste || cleaned.length > 22) {
+      const match = cleaned.match(/DKN[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})/);
+      if (match) {
+        return `DKN-${match[1]}-${match[2]}-${match[3]}`;
+      }
     }
-    if (!clean) return '';
-    const head = clean.slice(0, 3);
-    const body = clean.slice(3, 15);
-    const parts = [head];
+
+    const alnum = cleaned.replace(/[^A-Z0-9]/g, '');
+    if (!alnum) return '';
+
+    // Allow partial typing/backspacing of "D", "DK", "DKN" freely without prepending extra DKN!
+    if (alnum === 'D' || alnum === 'DK' || alnum === 'DKN') {
+      return alnum;
+    }
+
+    let full = alnum;
+    if (!full.startsWith('DKN')) {
+      // Only auto-prefix DKN if the user pasted/typed a 12-char body or non-D start
+      if (full.length >= 4 && !'DKN'.startsWith(full)) {
+        full = 'DKN' + full;
+      } else {
+        return full.slice(0, 15);
+      }
+    }
+
+    const body = full.slice(3, 15);
+    const parts = ['DKN'];
     for (let i = 0; i < body.length; i += 4) {
       parts.push(body.slice(i, i + 4));
     }
     return parts.join('-');
   }
 
+  function updateCodeInputHint(formatted) {
+    const hint = document.getElementById('activation-code-hint');
+    const inp = document.getElementById('activation-code-input');
+    if (!hint || !inp) return;
+    const body = formatted.replace(/^DKN-?/i, '').replace(/-/g, '');
+    const hasAmbiguous = /[0O1IL]/.test(body);
+    hint.textContent = hasAmbiguous ? t('codeAmbiguousWarn') : t('codeHint');
+    hint.classList.toggle('is-warn', hasAmbiguous);
+    inp.setAttribute('aria-invalid', hasAmbiguous ? 'true' : 'false');
+  }
+
   function updateFinishSummary() {
     const fl = document.getElementById('finish-lang');
-    const fw = document.getElementById('finish-whiskey-dir');
+    const fp = document.getElementById('finish-port-dir');
     const fg = document.getElementById('finish-game-dir');
     if (fl) fl.textContent = t('langName');
-    if (fw) fw.textContent = state.whiskeyDir || '—';
+    if (fp) fp.textContent = state.portDir || '—';
     if (fg) fg.textContent = state.gameDataDir || '—';
+  }
+
+  function syncGameDirInputs(dir) {
+    state.gameDataDir = dir;
+    const preInput = document.getElementById('preflight-data-dir');
+    const preDisp = document.getElementById('preflight-dir-display');
+    const existInput = document.getElementById('existing-folder-input');
+    if (preInput) preInput.value = dir;
+    if (preDisp) preDisp.textContent = dir;
+    if (existInput) existInput.value = dir;
   }
 
   async function runPreflight() {
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
     const manifestUrl = document.getElementById('manifest-url-input').value.trim();
-    state.gameDataDir = targetDir;
+    const loading = document.getElementById('preflight-loading');
+    const list = document.getElementById('preflight-list');
+    syncGameDirInputs(targetDir);
+    if (loading) loading.hidden = false;
+    if (list) list.replaceChildren();
     try {
       const rep = await invoke('run_preflight', {
         targetDir,
         manifestUrl: manifestUrl || null,
         fallbackTotalBytes: null
       });
-      const list = document.getElementById('preflight-list');
-      list.innerHTML = '';
-      for (const check of rep.checks) {
-        const row = document.createElement('div');
-        row.className = 'check-item';
-        const info = document.createElement('div');
-        const title = document.createElement('strong');
-        title.textContent = state.lang === 'ar' ? check.titleAr : check.titleEn;
-        const detail = document.createElement('p');
-        detail.textContent = state.lang === 'ar' ? check.detailAr : check.detailEn;
-        info.appendChild(title);
-        info.appendChild(detail);
-        if (check.actionUrl) {
-          const act = document.createElement('button');
-          act.type = 'button';
-          act.className = 'link-btn';
-          act.textContent = check.actionUrl;
-          act.addEventListener('click', () => invoke('open_external_url', { url: check.actionUrl }));
-          info.appendChild(act);
-        }
-        const badge = document.createElement('span');
-        badge.className = `badge badge-${check.level}`;
-        badge.textContent = check.level === 'green' ? t('badgeOk') : check.level === 'yellow' ? t('badgeWarn') : t('badgeFail');
-        row.appendChild(info);
-        row.appendChild(badge);
-        list.appendChild(row);
-      }
+      state.lastPreflightReport = rep;
+      renderPreflightItems(rep);
       state.preflightOk = Boolean(rep.canProceed);
       document.getElementById('btn-s3-next').disabled = !state.preflightOk;
     } catch (err) {
       state.preflightOk = false;
       document.getElementById('btn-s3-next').disabled = true;
-      const list = document.getElementById('preflight-list');
-      list.textContent = String(err);
+      if (list) list.textContent = String(err);
+    } finally {
+      if (loading) loading.hidden = true;
     }
   }
 
-  async function browseDirectory(inputId, syncField = true) {
+  async function pickDirectory() {
     const selected = await dialog.open({ directory: true, multiple: false });
-    if (typeof selected === 'string' && selected) {
-      document.getElementById(inputId).value = selected;
-      if (syncField && (inputId === 'preflight-data-dir' || inputId === 'existing-folder-input')) {
-        state.gameDataDir = selected;
-      }
-      return selected;
-    }
-    return null;
+    return typeof selected === 'string' && selected ? selected : null;
+  }
+
+  function translatePortStage(stage) {
+    const map = {
+      fetching_release: 'stageFetchingRelease',
+      verifying_signature: 'stageVerifyingSig',
+      downloading_port: 'stageDownloadingPort',
+      verifying_archive: 'stageVerifyingArchive',
+      extracting: 'stageExtracting',
+      done: 'stageDone'
+    };
+    return map[stage] ? t(map[stage]) : stage;
   }
 
   async function bootstrap() {
     await loadLocales();
     const init = await invoke('get_initial_state');
-    state.whiskeyRepo = init.defaultWhiskeyRepo;
-    state.whiskeyDir = init.defaultWhiskeyDir;
-    state.gameDataDir = init.defaultGameDataDir;
+    state.portRepo = init.defaultPortRepo;
+    state.portDir = init.defaultPortDir;
+    state.portInstalled = Boolean(init.isPortInstalled);
+    state.offlineBundle = init.offlineBundle || null;
 
     document.getElementById('setup-version-badge').textContent = `v${init.setupVersion}`;
-    document.getElementById('preflight-data-dir').value = init.defaultGameDataDir;
-    document.getElementById('existing-folder-input').value = init.defaultGameDataDir;
-    document.getElementById('whiskey-install-dir').value = init.defaultWhiskeyDir;
+    syncGameDirInputs(init.defaultGameDataDir);
+    document.getElementById('port-install-dir').value = init.defaultPortDir;
     document.getElementById('manifest-url-input').value = init.defaultManifestUrl;
 
-    if (init.cachedReleaseRepo) state.whiskeyRepo = init.cachedReleaseRepo;
+    if (init.cachedReleaseRepo) state.portRepo = init.cachedReleaseRepo;
     if (init.hasCachedActivation) {
       state.activated = true;
+      state.cachedCodePrefix = init.cachedCodePrefix || 'DKN';
       document.getElementById('btn-s2-next').disabled = false;
-      document.getElementById('cached-activation-banner').hidden = false;
-      document.getElementById('cached-activation-title').textContent = t('cachedTitle');
-      document.getElementById('cached-activation-detail').textContent = t('cachedDetail', {
-        prefix: init.cachedCodePrefix || 'DKN'
-      });
     }
 
-    if (init.offlineBundle?.found) {
-      state.offlineBundleDir = init.offlineBundle.bundleDir;
-      document.getElementById('offline-bundle-banner').hidden = false;
-      document.getElementById('offline-bundle-meta').textContent = `${init.offlineBundle.dataVersion || ''} (${init.offlineBundle.fileCount} files)`;
-    }
-
+    // Apply detected language FIRST so every dynamic banner translates cleanly!
     applyLanguage(init.detectedLocale);
     renderStepPills();
   }
@@ -213,6 +358,9 @@
     btn.addEventListener('click', () => goToStep(Number(btn.dataset.prev)));
   });
 
+  document.getElementById('btn-header-whatsapp').addEventListener('click', () =>
+    invoke('open_external_url', { url: WHATSAPP_BASE })
+  );
   document.getElementById('btn-smartscreen-welcome').addEventListener('click', () =>
     invoke('open_external_url', { url: GUIDE_URL })
   );
@@ -222,36 +370,76 @@
   document.getElementById('btn-finish-whatsapp').addEventListener('click', () =>
     invoke('open_external_url', { url: WHATSAPP_BASE })
   );
+  document.getElementById('btn-data-whatsapp').addEventListener('click', () =>
+    invoke('open_external_url', { url: WHATSAPP_BASE })
+  );
 
-  document.getElementById('activation-code-input').addEventListener('input', (e) => {
-    e.target.value = formatMaskedCode(e.target.value);
+  const codeInput = document.getElementById('activation-code-input');
+  codeInput.addEventListener('input', (e) => {
+    const formatted = formatCodeInput(e.target.value, { isPaste: false });
+    e.target.value = formatted;
+    updateCodeInputHint(formatted);
+  });
+  codeInput.addEventListener('paste', (e) => {
+    const pasted = e.clipboardData?.getData('text');
+    if (!pasted) return;
+    e.preventDefault();
+    const formatted = formatCodeInput(pasted, { isPaste: true });
+    codeInput.value = formatted;
+    updateCodeInputHint(formatted);
+  });
+
+  document.getElementById('btn-paste-code').addEventListener('click', async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip) {
+        const formatted = formatCodeInput(clip, { isPaste: true });
+        codeInput.value = formatted;
+        updateCodeInputHint(formatted);
+        codeInput.focus();
+      }
+    } catch {
+      setStatus('activation-status', 'activation-status-text', t('pasteFailed'), 'info');
+      codeInput.focus();
+    }
   });
 
   document.getElementById('btn-use-cached').addEventListener('click', () => {
     state.activated = true;
     goToStep(3);
   });
+  document.getElementById('btn-activation-continue-inline').addEventListener('click', () => {
+    if (state.activated) goToStep(3);
+  });
 
   document.getElementById('activation-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const btn = document.getElementById('btn-activate');
     const waBtn = document.getElementById('btn-activation-whatsapp');
+    const inlineNext = document.getElementById('btn-activation-continue-inline');
     btn.disabled = true;
     waBtn.hidden = true;
+    inlineNext.hidden = true;
     try {
       const res = await invoke('activate_code', {
-        code: document.getElementById('activation-code-input').value,
+        code: codeInput.value,
         apiBase: null
       });
       const msg = state.lang === 'ar' ? res.messageAr : res.messageEn;
       setStatus('activation-status', 'activation-status-text', msg, res.ok ? 'ok' : 'error');
       if (res.ok) {
         state.activated = true;
-        if (res.release?.repo) state.whiskeyRepo = res.release.repo;
+        codeInput.setAttribute('aria-invalid', 'false');
+        if (res.release?.repo) state.portRepo = res.release.repo;
         document.getElementById('btn-s2-next').disabled = false;
-      } else if (res.whatsappUrl) {
-        waBtn.hidden = false;
-        waBtn.onclick = () => invoke('open_external_url', { url: res.whatsappUrl });
+        inlineNext.hidden = false;
+        inlineNext.focus();
+      } else {
+        codeInput.setAttribute('aria-invalid', 'true');
+        if (res.whatsappUrl) {
+          waBtn.hidden = false;
+          waBtn.onclick = () => invoke('open_external_url', { url: res.whatsappUrl });
+        }
       }
     } catch (err) {
       setStatus('activation-status', 'activation-status-text', String(err), 'error');
@@ -261,40 +449,54 @@
   });
 
   document.getElementById('btn-browse-data-s3').addEventListener('click', async () => {
-    if (await browseDirectory('preflight-data-dir')) {
-      document.getElementById('existing-folder-input').value = state.gameDataDir;
+    const picked = await pickDirectory();
+    if (picked) {
+      syncGameDirInputs(picked);
       await runPreflight();
     }
   });
   document.getElementById('btn-recheck').addEventListener('click', runPreflight);
-  document.getElementById('btn-browse-whiskey').addEventListener('click', async () => {
-    const picked = await browseDirectory('whiskey-install-dir', false);
-    if (picked) state.whiskeyDir = picked;
+
+  document.getElementById('btn-browse-port').addEventListener('click', async () => {
+    const picked = await pickDirectory();
+    if (picked) {
+      document.getElementById('port-install-dir').value = picked;
+      state.portDir = picked;
+    }
   });
 
-  document.getElementById('btn-install-whiskey').addEventListener('click', async () => {
-    const btn = document.getElementById('btn-install-whiskey');
+  document.getElementById('btn-install-port').addEventListener('click', async () => {
+    const btn = document.getElementById('btn-install-port');
     btn.disabled = true;
-    const installDir = document.getElementById('whiskey-install-dir').value.trim();
-    state.whiskeyDir = installDir;
+    const installDir = document.getElementById('port-install-dir').value.trim();
+    state.portDir = installDir;
+    setProgress('port-progress-bar', null);
+    document.getElementById('port-progress-stage').textContent = t('stageFetchingRelease');
+    document.getElementById('port-progress-pct').textContent = '…';
     try {
-      const res = await invoke('install_whiskey', {
-        repo: state.whiskeyRepo,
+      const res = await invoke('install_port', {
+        repo: state.portRepo,
         installDir,
         language: state.lang,
         gamePath: state.gameDataDir || null,
         createShortcuts: document.getElementById('chk-shortcuts').checked
       });
+      state.portInstalled = true;
+      renderPortInstalledUi();
       setStatus(
-        'whiskey-status',
-        'whiskey-status-text',
-        `${res.version} verified (SHA-256: ${res.zipSha256.slice(0, 16)}…) → ${res.installDir}`,
+        'port-status',
+        'port-status-text',
+        t('portInstalledOk', { version: res.version }),
         'ok'
       );
-      document.getElementById('whiskey-progress-bar').style.width = '100%';
-      document.getElementById('whiskey-progress-pct').textContent = '100%';
+      setProgress('port-progress-bar', 100);
+      document.getElementById('port-progress-stage').textContent = t('stageDone');
+      document.getElementById('port-progress-pct').textContent = '100%';
+      document.getElementById('btn-s4-next').focus();
     } catch (err) {
-      setStatus('whiskey-status', 'whiskey-status-text', String(err), 'error');
+      setProgress('port-progress-bar', 0);
+      document.getElementById('port-progress-pct').textContent = '0%';
+      setStatus('port-status', 'port-status-text', String(err), 'error');
     } finally {
       btn.disabled = false;
     }
@@ -305,7 +507,7 @@
     const out = document.getElementById('manifest-summary');
     try {
       const info = await invoke('fetch_manifest_info', { manifestUrl: url });
-      const gb = (info.totalBytes / (1024 ** 3)).toFixed(2);
+      const gb = (info.totalBytes / 1024 ** 3).toFixed(2);
       out.textContent = t('manifestSummary', {
         version: info.dataVersion,
         files: info.fileCount,
@@ -317,6 +519,23 @@
     }
   });
 
+  document.getElementById('btn-data-continue-inline').addEventListener('click', () => {
+    if (state.dataReady) goToStep(6);
+  });
+
+  function showDataOutcome(ok, msg, { offerHelp = false } = {}) {
+    setStatus('data-status', 'data-status-text', msg, ok ? 'ok' : 'error');
+    const inlineNext = document.getElementById('btn-data-continue-inline');
+    const waBtn = document.getElementById('btn-data-whatsapp');
+    if (inlineNext) inlineNext.hidden = !ok;
+    if (waBtn) waBtn.hidden = ok || !offerHelp;
+    if (ok) {
+      state.dataReady = true;
+      document.getElementById('btn-s5-next').disabled = false;
+      inlineNext?.focus();
+    }
+  }
+
   async function runDownload(mode) {
     const url = document.getElementById('manifest-url-input').value.trim();
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
@@ -326,6 +545,7 @@
     btnFull.disabled = true;
     btnCrit.disabled = true;
     btnPause.disabled = false;
+    setProgress('data-progress-bar', null);
     try {
       const out = await invoke('start_game_download', {
         manifestUrl: url,
@@ -335,14 +555,26 @@
       });
       const msg = state.lang === 'ar' ? out.messageAr : out.messageEn;
       const ok = out.status === 'completed' || out.status === 'selective_completed';
-      setStatus('data-status', 'data-status-text', msg, ok ? 'ok' : 'error');
-      if (ok) {
-        state.gameDataDir = targetDir;
-        state.dataReady = true;
-        document.getElementById('btn-s5-next').disabled = false;
+      if (out.status === 'paused_aborted' || out.status === 'paused_disk_full') {
+        state.downloadPaused = true;
+        btnFull.textContent = t('btnResumeDownload');
       }
+      if (!ok && out.status === 'failed') {
+        const adv = document.getElementById('advanced-download-tools');
+        if (adv) adv.open = true;
+      }
+      if (ok) {
+        syncGameDirInputs(targetDir);
+        setProgress('data-progress-bar', 100);
+        document.getElementById('data-progress-pct').textContent = '100%';
+        document.getElementById('data-progress-label').textContent = t('downloadDone');
+      }
+      showDataOutcome(ok, msg, { offerHelp: !ok && out.status !== 'paused_aborted' });
     } catch (err) {
-      setStatus('data-status', 'data-status-text', String(err), 'error');
+      const adv = document.getElementById('advanced-download-tools');
+      if (adv) adv.open = true;
+      setProgress('data-progress-bar', 0);
+      showDataOutcome(false, String(err), { offerHelp: true });
     } finally {
       btnFull.disabled = false;
       btnCrit.disabled = false;
@@ -357,6 +589,9 @@
   document.getElementById('btn-repair-data').addEventListener('click', async () => {
     const url = document.getElementById('manifest-url-input').value.trim();
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
+    const btnPause = document.getElementById('btn-pause-download');
+    btnPause.disabled = false;
+    setProgress('data-progress-bar', null);
     try {
       const rep = await invoke('verify_or_repair_data', {
         manifestUrl: url,
@@ -364,14 +599,12 @@
         refetchMissing: true,
         apiBase: null
       });
-      setStatus('data-status', 'data-status-text', state.lang === 'ar' ? rep.messageAr : rep.messageEn, rep.ok ? 'ok' : 'error');
-      if (rep.ok) {
-        state.gameDataDir = targetDir;
-        state.dataReady = true;
-        document.getElementById('btn-s5-next').disabled = false;
-      }
+      if (rep.ok) syncGameDirInputs(targetDir);
+      showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, { offerHelp: !rep.ok });
     } catch (err) {
-      setStatus('data-status', 'data-status-text', String(err), 'error');
+      showDataOutcome(false, String(err), { offerHelp: true });
+    } finally {
+      btnPause.disabled = true;
     }
   });
 
@@ -391,28 +624,27 @@
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
     try {
       const rep = await invoke('import_offline_package', { bundleDir, targetDir });
-      setStatus('data-status', 'data-status-text', state.lang === 'ar' ? rep.messageAr : rep.messageEn, rep.ok ? 'ok' : 'error');
-      if (rep.ok) {
-        state.gameDataDir = targetDir;
-        state.dataReady = true;
-        document.getElementById('btn-s5-next').disabled = false;
-      }
+      if (rep.ok) syncGameDirInputs(targetDir);
+      showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, { offerHelp: !rep.ok });
     } catch (err) {
-      setStatus('data-status', 'data-status-text', String(err), 'error');
+      showDataOutcome(false, String(err), { offerHelp: true });
     }
   }
 
   document.getElementById('btn-import-offline-detected').addEventListener('click', () => {
-    if (state.offlineBundleDir) importOffline(state.offlineBundleDir);
+    if (state.offlineBundle?.bundleDir) importOffline(state.offlineBundle.bundleDir);
   });
   document.getElementById('btn-import-offline-browse').addEventListener('click', async () => {
-    const picked = await dialog.open({ directory: true, multiple: false });
-    if (typeof picked === 'string' && picked) importOffline(picked);
+    const picked = await pickDirectory();
+    if (picked) importOffline(picked);
   });
 
-  document.getElementById('btn-browse-existing').addEventListener('click', () =>
-    browseDirectory('existing-folder-input')
-  );
+  document.getElementById('btn-browse-existing').addEventListener('click', async () => {
+    const picked = await pickDirectory();
+    if (picked) {
+      document.getElementById('existing-folder-input').value = picked;
+    }
+  });
 
   document.getElementById('btn-use-existing').addEventListener('click', async () => {
     const targetDir = document.getElementById('existing-folder-input').value.trim();
@@ -422,46 +654,59 @@
         targetDir,
         manifestUrl: manifestUrl || null
       });
-      setStatus('data-status', 'data-status-text', state.lang === 'ar' ? res.messageAr : res.messageEn, res.ok ? 'ok' : 'error');
-      if (res.ok) {
-        state.gameDataDir = res.path;
-        state.dataReady = true;
-        document.getElementById('btn-s5-next').disabled = false;
-      }
+      if (res.ok) syncGameDirInputs(res.path);
+      showDataOutcome(res.ok, state.lang === 'ar' ? res.messageAr : res.messageEn, { offerHelp: !res.ok });
     } catch (err) {
-      setStatus('data-status', 'data-status-text', String(err), 'error');
+      showDataOutcome(false, String(err), { offerHelp: true });
     }
   });
 
-  document.getElementById('btn-launch-whiskey').addEventListener('click', async () => {
+  document.getElementById('btn-launch-port').addEventListener('click', async () => {
     try {
-      await invoke('finalize_whiskey_config', {
+      await invoke('finalize_port_config', {
         language: state.lang,
         gamePath: state.gameDataDir,
         launchNow: true,
-        whiskeyDir: state.whiskeyDir || null
+        portDir: state.portDir || null
       });
     } catch (err) {
       setStatus('finish-status', 'finish-status-text', String(err), 'error');
     }
   });
 
-  listen('whiskey-install-progress', (evt) => {
+  listen('port-install-progress', (evt) => {
     const p = evt.payload;
     if (!p) return;
-    document.getElementById('whiskey-progress-stage').textContent = p.stage;
-    const pct = p.totalBytes > 0 ? Math.min(100, Math.round((p.bytesDownloaded / p.totalBytes) * 100)) : 15;
-    document.getElementById('whiskey-progress-bar').style.width = `${pct}%`;
-    document.getElementById('whiskey-progress-pct').textContent = `${pct}%`;
+    document.getElementById('port-progress-stage').textContent = translatePortStage(p.stage);
+    if (p.totalBytes > 0) {
+      const pct = Math.min(100, Math.round((p.bytesDownloaded / p.totalBytes) * 100));
+      setProgress('port-progress-bar', pct);
+      document.getElementById('port-progress-pct').textContent = `${pct}%`;
+    } else if (p.stage === 'done') {
+      setProgress('port-progress-bar', 100);
+      document.getElementById('port-progress-pct').textContent = '100%';
+    } else {
+      setProgress('port-progress-bar', null);
+      document.getElementById('port-progress-pct').textContent = '…';
+    }
   });
 
   listen('game-download-progress', (evt) => {
     const p = evt.payload;
     if (!p) return;
-    const pct = p.totalBytes > 0 ? Math.min(100, Math.round((p.bytesDone / p.totalBytes) * 100)) : 0;
-    document.getElementById('data-progress-bar').style.width = `${pct}%`;
-    document.getElementById('data-progress-pct').textContent = `${pct}%`;
-    document.getElementById('data-progress-label').textContent = `${p.currentFile || p.stage} (${p.activeHost})`;
+    if (p.totalBytes > 0) {
+      const pct = Math.min(100, Math.round((p.bytesDone / p.totalBytes) * 100));
+      setProgress('data-progress-bar', pct);
+      document.getElementById('data-progress-pct').textContent = `${pct}%`;
+      const doneGb = (p.bytesDone / 1024 ** 3).toFixed(2);
+      const totalGb = (p.totalBytes / 1024 ** 3).toFixed(2);
+      document.getElementById('data-progress-label').textContent = t('downloadingStage', {
+        done: doneGb,
+        total: totalGb
+      });
+    } else {
+      setProgress('data-progress-bar', null);
+    }
   });
 
   bootstrap();

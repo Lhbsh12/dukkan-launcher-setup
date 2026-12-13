@@ -14,7 +14,7 @@ use dukkan_setup::{
         DownloadMode, DownloaderConfig, MANIFEST_PUBLIC_KEY, download_game_data,
         fetch_verified_manifest, verify_and_repair,
     },
-    installer::{WHISKEY_RELEASE_PUBLIC_KEY, install_verified_whiskey},
+    installer::{DEFAULT_PORT_REPO, PORT_RELEASE_PUBLIC_KEY, install_verified_port},
     preflight::{FilesystemChecker, OsSystemProvider},
 };
 use reqwest::Client;
@@ -57,14 +57,14 @@ async fn main() -> Result<()> {
             .await;
             println!("{}", serde_json::to_string(&res)?);
         }
-        "install-whiskey" => {
+        "install-port" | "install-whiskey" => {
             let github_api = arg_val(&args, "--github-api").expect("--github-api required");
-            let repo = arg_val(&args, "--repo").unwrap_or_else(|| "Lhbsh12/dukkan-whiskey".to_owned());
+            let repo = arg_val(&args, "--repo").unwrap_or_else(|| DEFAULT_PORT_REPO.to_owned());
             let install_dir = PathBuf::from(arg_val(&args, "--install-dir").expect("--install-dir required"));
             let cfg_path = PathBuf::from(arg_val(&args, "--config").expect("--config required"));
             let lang = arg_val(&args, "--lang").unwrap_or_else(|| "ar".to_owned());
             let game_path = arg_val(&args, "--game-path");
-            let out = install_verified_whiskey(
+            let out = install_verified_port(
                 &client,
                 &github_api,
                 &repo,
@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
                 &cfg_path,
                 &lang,
                 game_path.as_deref(),
-                WHISKEY_RELEASE_PUBLIC_KEY,
+                PORT_RELEASE_PUBLIC_KEY,
                 false,
                 |_| {},
             )
@@ -154,6 +154,7 @@ async fn main() -> Result<()> {
                 &target_dir,
                 &cfg,
                 refetch,
+                None,
                 |_| {},
             )
             .await?;
