@@ -10,10 +10,15 @@
   <div class="wizard-shell">
     <header class="wizard-header">
       <div class="brand">
-        <img src="assets/logo.png" alt="Dukkan Games" width="40" height="44">
-        <div>
+        <div class="brand-logo-wrap">
+          <img src="assets/logo.png" alt="Dukkan Games" width="30" height="30">
+        </div>
+        <div class="brand-text-col">
           <strong data-i18n="appTitle">Dukkan Port Setup</strong>
-          <span class="version-pill" id="setup-version-badge">v1.1.4</span>
+          <div class="brand-meta-row">
+            <span class="version-pill" id="setup-version-badge">v1.1.5</span>
+            <button type="button" class="brand-site-link" id="btn-header-site" dir="ltr" data-i18n="siteLinkLabel">dukkangames.com ↗</button>
+          </div>
         </div>
       </div>
 
@@ -312,6 +317,17 @@
         </div>
       </section>
     </main>
+
+    <footer class="wizard-footer">
+      <div class="footer-brand">
+        <span data-i18n="footerBrandCopy">Official Dukkan Games Installer</span>
+      </div>
+      <div class="footer-links">
+        <button type="button" class="link-btn footer-link" id="btn-footer-site" dir="ltr" data-i18n="siteLinkLabel">dukkangames.com ↗</button>
+        <button type="button" class="link-btn footer-link" id="btn-footer-guide" data-i18n="footerGuide">Setup Guide ↗</button>
+        <button type="button" class="link-btn footer-link" id="btn-footer-whatsapp" data-i18n="footerWhatsApp">WhatsApp Support ↗</button>
+      </div>
+    </footer>
   </div>
 
   <script src="app.js"></script>

@@ -1,9 +1,18 @@
-/* Modeled on C:\DUKKAN\Website\dukkan-theme.css (dark theme, WCAG AA, logical RTL/LTR, strict CSP) */
+/* Modeled on C:\DUKKAN\Website\styles.css & dukkan-theme.css (dark theme, WCAG AA, logical RTL/LTR, strict CSP) */
+@font-face {
+  font-family: "Archivo";
+  src: url("../fonts/archivo-latin.woff2") format("woff2");
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-style: normal;
+  font-display: block;
+}
+
 :root {
-  --bg: #070b14;
-  --bg-soft: #0b1220;
-  --surface: #101a2a;
-  --surface-2: #162237;
+  --bg: #050914;
+  --bg-soft: #0b1428;
+  --surface: #0e1930;
+  --surface-2: #13223e;
   --surface-3: #1b2d47;
   --text: #f3f6fc;
   --muted: #b0bfd4;
@@ -16,7 +25,7 @@
   --danger: #fca5a5;
   --radius-md: 14px;
   --radius-lg: 20px;
-  --font-en: "Inter", "Archivo", "Segoe UI", system-ui, sans-serif;
+  --font-en: "Archivo", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-ar: "Cairo", "Tajawal", "Noto Kufi Arabic", "Segoe UI", "Tahoma", sans-serif;
   color-scheme: dark;
 }
@@ -27,9 +36,27 @@
 html, body {
   margin: 0;
   min-height: 100%;
-  background: radial-gradient(ellipse at 12% 0%, #182c4c66, transparent 48%), var(--bg);
+  background: radial-gradient(ellipse at 12% 0%, rgba(31, 101, 242, 0.2), transparent 48%), var(--bg);
   color: var(--text);
   font-family: var(--font-en);
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  position: relative;
+}
+
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.35;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 48px 48px;
 }
 
 html[lang="ar"], html[lang="ar"] body, html[lang="ar"] button, html[lang="ar"] input {
@@ -46,9 +73,18 @@ button, input {
 }
 
 .wizard-shell {
+  position: relative;
+  z-index: 1;
   width: min(920px, calc(100% - 32px));
   margin-inline: auto;
-  padding-block: 16px 28px;
+  padding-block: 16px 24px;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.wizard-main {
+  flex: 1 0 auto;
 }
 
 .wizard-header {
@@ -68,23 +104,75 @@ button, input {
   gap: 12px;
 }
 
-.brand img {
-  width: 40px;
+.brand-logo-wrap {
+  width: 44px;
   height: 44px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: linear-gradient(145deg, #102041, #070d1b);
+  border: 1px solid rgba(90, 148, 255, 0.5);
+  box-shadow: 0 6px 18px rgba(31, 101, 242, 0.24);
+}
+
+.brand-logo-wrap img {
+  width: 30px;
+  height: 30px;
   object-fit: contain;
+  display: block;
+}
+
+.brand-text-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .brand strong {
   display: block;
-  font-size: 1rem;
+  font-size: 1.02rem;
   font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.brand-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .version-pill {
-  display: inline-block;
-  margin-top: 2px;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
   font-size: 0.72rem;
+  font-weight: 700;
   color: var(--blue);
+}
+
+.brand-site-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(90, 148, 255, 0.42);
+  background: rgba(31, 101, 242, 0.14);
+  color: #b7d4ff;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.brand-site-link:hover {
+  background: rgba(31, 101, 242, 0.28);
+  border-color: var(--blue);
+  color: #ffffff;
 }
 
 .header-tools {
@@ -377,12 +465,15 @@ input[aria-invalid="true"] {
 
 .btn-primary {
   background: linear-gradient(135deg, #1f65f2, #184cc8);
-  border-color: #467de8;
+  border-color: rgba(114, 166, 255, 0.48);
   color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 6px 20px rgba(31, 101, 242, 0.28);
 }
 
 .btn-primary:hover:not(:disabled) {
   background: linear-gradient(135deg, #2872ff, #1e57dc);
+  border-color: rgba(139, 178, 255, 0.78);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 10px 26px rgba(31, 101, 242, 0.4);
 }
 
 .btn-muted {
@@ -671,6 +762,31 @@ input[aria-invalid="true"] {
   display: flex;
   justify-content: space-between;
   gap: 12px;
+}
+
+.wizard-footer {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.footer-links {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.footer-link {
+  font-size: 0.8rem;
+  padding: 2px 0;
 }
 
 @media (max-width: 720px) {

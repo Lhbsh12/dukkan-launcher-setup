@@ -103,5 +103,9 @@
   "btnOpenVcppBrowser": "Or download in browser ↗",
   "vcppInstalling": "Downloading & verifying official Microsoft Runtime — click Yes if Windows asks for permission…",
   "btnDownloadLatestSetup": "Download Latest DukkanSetup.exe ↗",
-  "setupUpdateRequired": "A newer setup wizard is required (current v{current}, minimum v{required}). Click below to download the latest DukkanSetup.exe."
+  "setupUpdateRequired": "A newer setup wizard is required (current v{current}, minimum v{required}). Click below to download the latest DukkanSetup.exe.",
+  "siteLinkLabel": "dukkangames.com ↗",
+  "footerBrandCopy": "Official Dukkan Games Installer",
+  "footerGuide": "Setup Guide ↗",
+  "footerWhatsApp": "WhatsApp Support ↗"
 }

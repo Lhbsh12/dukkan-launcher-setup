@@ -103,5 +103,9 @@
   "btnOpenVcppBrowser": "أو التحميل عبر المتصفح ↗",
   "vcppInstalling": "جاري تحميل وفحص حزمة Microsoft الرسمية — وافق إذا طلب ويندوز الإذن بالتشغيل…",
   "btnDownloadLatestSetup": "تحميل أحدث إصدار من DukkanSetup.exe ↗",
-  "setupUpdateRequired": "يتطلب هذا الإصدار نسخة أحدث من أداة التثبيت (الإصدار الحالي v{current}، المطلوب v{required}). اضغط بالأسفل لتحميل أحدث نسخة."
+  "setupUpdateRequired": "يتطلب هذا الإصدار نسخة أحدث من أداة التثبيت (الإصدار الحالي v{current}، المطلوب v{required}). اضغط بالأسفل لتحميل أحدث نسخة.",
+  "siteLinkLabel": "dukkangames.com ↗",
+  "footerBrandCopy": "مثبّت دكّان الألعاب الرسمي",
+  "footerGuide": "دليل التثبيت ↗",
+  "footerWhatsApp": "دعم واتساب ↗"
 }

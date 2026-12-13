@@ -3,6 +3,7 @@
   const invoke = core.invoke;
   const listen = event.listen;
 
+  const SITE_URL = 'https://dukkangames.com';
   const GUIDE_URL = 'https://dukkangames.com/launcher-guide';
   const WHATSAPP_BASE = 'https://wa.me/962776473265';
   const SETUP_LATEST_DOWNLOAD_URL =
@@ -11,7 +12,7 @@
   const state = {
     step: 1,
     lang: 'en',
-    setupVersion: '1.1.4',
+    setupVersion: '1.1.5',
     locales: {},
     activated: false,
     cachedCodePrefix: null,
@@ -550,6 +551,18 @@
     btn.addEventListener('click', () => goToStep(Number(btn.dataset.prev)));
   });
 
+  document.getElementById('btn-header-site').addEventListener('click', () =>
+    invoke('open_external_url', { url: SITE_URL })
+  );
+  document.getElementById('btn-footer-site').addEventListener('click', () =>
+    invoke('open_external_url', { url: SITE_URL })
+  );
+  document.getElementById('btn-footer-guide').addEventListener('click', () =>
+    invoke('open_external_url', { url: GUIDE_URL })
+  );
+  document.getElementById('btn-footer-whatsapp').addEventListener('click', () =>
+    invoke('open_external_url', { url: WHATSAPP_BASE })
+  );
   document.getElementById('btn-header-whatsapp').addEventListener('click', () =>
     invoke('open_external_url', { url: WHATSAPP_BASE })
   );
