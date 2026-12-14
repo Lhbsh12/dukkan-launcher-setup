@@ -1832,32 +1832,32 @@ where
     F: FnMut(DownloadProgressEvent),
 {
     verify_manifest_v2(manifest, public_key)?;
+    let ver_status = check_min_client_version(&cfg.current_client_version, &manifest.min_client_version)?;
+    if ver_status.update_required {
+        return Ok(VerifyRepairReport {
+            ok: false,
+            cancelled: false,
+            update_required: true,
+            verified_ok: 0,
+            repaired: 0,
+            fetched_deferred: 0,
+            missing_unrepaired: manifest.files.len(),
+            quarantined_files: Vec::new(),
+            bytes_transferred: 0,
+            mirror_switches: 0,
+            retry_count: 0,
+            host_used: "local-verify".to_owned(),
+            message_en: format!(
+                "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanGamesLauncher.exe and try again.",
+                ver_status.current_version, ver_status.min_required_version
+            ),
+            message_ar: format!(
+                "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanGamesLauncher.exe وأعد المحاولة.",
+                ver_status.current_version, ver_status.min_required_version
+            ),
+        });
+    }
     if refetch_missing {
-        let ver_status = check_min_client_version(&cfg.current_client_version, &manifest.min_client_version)?;
-        if ver_status.update_required {
-            return Ok(VerifyRepairReport {
-                ok: false,
-                cancelled: false,
-                update_required: true,
-                verified_ok: 0,
-                repaired: 0,
-                fetched_deferred: 0,
-                missing_unrepaired: manifest.files.len(),
-                quarantined_files: Vec::new(),
-                bytes_transferred: 0,
-                mirror_switches: 0,
-                retry_count: 0,
-                host_used: "local-verify".to_owned(),
-                message_en: format!(
-                    "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanGamesLauncher.exe and run Repair again.",
-                    ver_status.current_version, ver_status.min_required_version
-                ),
-                message_ar: format!(
-                    "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanGamesLauncher.exe وأعد المحاولة.",
-                    ver_status.current_version, ver_status.min_required_version
-                ),
-            });
-        }
         let fs_name = cfg
             .fs_checker
             .filesystem_name(target_dir)

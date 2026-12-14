@@ -2085,4 +2085,13 @@ async fn telemetry_sends_signed_receipt_header_and_repair_enforces_min_client_ve
     assert!(rep.message_en.contains("99.0.0"));
     assert!(rep.message_ar.contains("99.0.0"));
     assert!(!dest.path().join("download-state.json").exists());
+
+    // 3. Read-only folder evaluation (Step 5 Use This Folder) must ALSO enforce minClientVersion
+    let rep_ro = verify_and_repair(&Client::new(), &manifest, &kp.pub_raw, dest.path(), &cfg, false, None, |_| {})
+        .await
+        .unwrap();
+    assert!(!rep_ro.ok);
+    assert!(rep_ro.update_required);
+    assert!(dukkan_setup::installer::port_tag_meets_minimum("v0.2.2-dukkangames.1", "0.2.2").unwrap());
+    assert!(!dukkan_setup::installer::port_tag_meets_minimum("v0.2.1-dukkangames.1", "0.2.2").unwrap());
 }

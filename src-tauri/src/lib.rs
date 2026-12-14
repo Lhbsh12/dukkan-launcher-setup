@@ -125,6 +125,7 @@ pub struct InitialWizardState {
     pub cached_code_prefix: Option<String>,
     pub cached_activated_at: Option<String>,
     pub cached_release_repo: Option<String>,
+    pub cached_release_min_version: Option<String>,
     pub offline_bundle: OfflineBundleInfo,
 }
 
@@ -291,6 +292,14 @@ where
                     Ok(rep) if rep.cancelled => ExistingFolderResult {
                         ok: false,
                         cancelled: true,
+                        path: trimmed.to_owned(),
+                        message_en: rep.message_en.clone(),
+                        message_ar: rep.message_ar.clone(),
+                        verified: Some(rep),
+                    },
+                    Ok(rep) if rep.update_required => ExistingFolderResult {
+                        ok: false,
+                        cancelled: false,
                         path: trimmed.to_owned(),
                         message_en: rep.message_en.clone(),
                         message_ar: rep.message_ar.clone(),
@@ -510,6 +519,7 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
                 c.release.repo.clone()
             }
         }),
+        cached_release_min_version: cached.as_ref().map(|c| c.release.min_version.clone()),
         offline_bundle,
     }
 }

@@ -20,7 +20,7 @@ use dukkan_setup::{
         DEFAULT_PORT_REPO, PORT_RELEASE_PUBLIC_KEY, PortInstallResult,
         SETUP_LATEST_DOWNLOAD_URL, SETUP_VERSION, check_min_client_version,
         default_port_config_path, default_port_install_dir, detect_installed_port,
-        install_verified_port, save_port_config,
+        install_verified_port, port_tag_meets_minimum, save_port_config,
     },
     preflight::{
         CheckItem, OsSystemProvider, PreflightReport, VcppInstallResult,
@@ -188,6 +188,7 @@ async fn install_port(
     app: AppHandle,
     state: State<'_, DownloaderRuntimeState>,
     repo: Option<String>,
+    min_port_version: Option<String>,
     install_dir: String,
     language: String,
     game_path: Option<String>,
@@ -209,7 +210,7 @@ async fn install_port(
     let install_path = PathBuf::from(&install_trimmed);
     let cfg_path = default_port_config_path();
     let app_clone = app.clone();
-    install_verified_port(
+    let installed = install_verified_port(
         &state.client,
         "https://api.github.com",
         &repo_name,
@@ -224,7 +225,16 @@ async fn install_port(
         },
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if let Some(min_ver) = min_port_version.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(false) = port_tag_meets_minimum(&installed.version, min_ver)
+    {
+        return Err(format!(
+            "Latest published DukkanGames Port release {} is still below minimum supported version {}. Please retry in a few minutes.",
+            installed.version, min_ver
+        ));
+    }
+    Ok(installed)
 }
 
 #[tauri::command]

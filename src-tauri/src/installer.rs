@@ -283,6 +283,22 @@ pub fn check_min_client_version(current: &str, min_required: &str) -> Result<Cli
     })
 }
 
+/// Checks whether a Port release tag (such as `v0.2.2-dukkangames.1`) satisfies a minimum X.Y.Z version.
+pub fn port_tag_meets_minimum(tag: &str, min_required: &str) -> Result<bool> {
+    let base_ver = |raw: &str| -> Result<Version> {
+        let stripped = raw
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
+        let parsed = Version::parse(stripped)
+            .with_context(|| format!("Invalid port release version: {raw}"))?;
+        Ok(Version::new(parsed.major, parsed.minor, parsed.patch))
+    };
+    Ok(base_ver(tag)? >= base_ver(min_required)?)
+}
+
 pub fn validate_asset_url(
     url_str: &str,
     repo: &str,

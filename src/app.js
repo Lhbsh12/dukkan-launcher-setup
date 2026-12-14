@@ -729,6 +729,7 @@
     document.getElementById('manifest-url-input').value = init.defaultManifestUrl;
 
     if (init.cachedReleaseRepo) state.portRepo = init.cachedReleaseRepo;
+    if (init.cachedReleaseMinVersion) state.minPortVersion = init.cachedReleaseMinVersion;
     if (init.hasCachedActivation) {
       state.activated = true;
       state.cachedCodePrefix = init.cachedCodePrefix || 'DKN';
@@ -850,6 +851,7 @@
         state.activated = true;
         codeInput.setAttribute('aria-invalid', 'false');
         if (res.release?.repo) state.portRepo = res.release.repo;
+        if (res.release?.minVersion) state.minPortVersion = res.release.minVersion;
         inlineNext.hidden = false;
       } else {
         codeInput.setAttribute('aria-invalid', 'true');
@@ -915,6 +917,7 @@
     try {
       const res = await invoke('install_port', {
         repo: state.portRepo,
+        minPortVersion: state.minPortVersion || null,
         installDir,
         language: state.lang,
         gamePath: state.gameDataDir || null,
@@ -1227,8 +1230,10 @@
           if (adv) adv.open = true;
         }
       }
+      const needsUpdate = Boolean(res.verified?.updateRequired);
       showDataOutcomeLocalized(res.ok, res.messageEn, res.messageAr, {
-        offerHelp: !res.ok && !cancelled,
+        offerUpdate: needsUpdate,
+        offerHelp: !res.ok && !cancelled && !needsUpdate,
         infoOnly: cancelled
       });
     } catch (err) {
