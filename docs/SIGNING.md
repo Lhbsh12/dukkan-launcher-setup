@@ -10,7 +10,7 @@ All customer-facing executables, archives, and game-data manifests are verified 
      - `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-port\launcher\src-tauri\dukkan-update-ed25519.pub`
      - `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-launcher\src-tauri\keys\dukkan-port-release.pub`
    - Signs `SHA256SUMS.txt` (`SHA256SUMS.txt.sig`) for `Lhbsh12/dukkangames-port` GitHub Releases.
-   - GitHub Actions secret (`dukkangames-port`): `RELEASE_SIGNING_PRIVATE_KEY` (PKCS#8 PEM from `C:\DUKKAN\Private-Data\launcher-keys\whiskey-release.key`, never committed to git).
+   - GitHub Actions secret (`dukkangames-port` & `dukkangames-launcher`): `RELEASE_SIGNING_PRIVATE_KEY` (PKCS#8 PEM kept strictly outside git, never committed).
 
 2. **`manifest-signing` keypair**
    - Embedded public key (`e9045d10e019b6d7f1129fe7b6cd0bbe3173ba841dc6c60d2feec1581085372b`):
@@ -25,7 +25,7 @@ All customer-facing executables, archives, and game-data manifests are verified 
 While Ed25519 guarantees cryptographic tamper-resistance, Windows Defender SmartScreen displays an "Unknown publisher" warning until binaries carry a trusted OV/EV Authenticode signature (and build SmartScreen reputation, or immediate pass with EV).
 
 Both GitHub Actions workflows contain pre-wired `signtool.exe` steps gated behind repository variable `ENABLE_AUTHENTICODE`:
-- `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-port\.github\workflows\release.yml` (signs `whiskey.exe` and `whiskey-launcher.exe` BEFORE zipping & computing `SHA256SUMS.txt`, then runs `signtool verify /pa`).
+- `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-port\.github\workflows\release.yml` (signs `DukkanGamesEngine.exe` and `DukkanGamesPort.exe` BEFORE zipping & computing `SHA256SUMS.txt`, then runs `signtool verify /pa`).
 - `C:\DUKKAN\Dukkan-Port-Launcher\dukkangames-launcher\.github\workflows\build-setup.yml` (signs `dist/DukkanGamesLauncher.exe` AFTER cargo build and BEFORE generating `SHA256SUMS.txt`, then runs `signtool verify /pa`).
 
 ### Steps to Enable Authenticode in Production

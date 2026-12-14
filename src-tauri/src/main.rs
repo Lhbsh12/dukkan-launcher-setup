@@ -17,14 +17,18 @@ use dukkan_setup::{
         import_offline_bundle_with_progress, verify_and_repair,
     },
     installer::{
-        DEFAULT_PORT_REPO, PORT_RELEASE_PUBLIC_KEY, PortInstallResult,
-        SETUP_LATEST_DOWNLOAD_URL, SETUP_VERSION, check_min_client_version,
+        DEFAULT_PORT_REPO, DEFAULT_SETUP_REPO, PORT_RELEASE_PUBLIC_KEY, PortInstallResult,
+        SETUP_LATEST_DOWNLOAD_URL, SETUP_VERSION, SetupSelfUpdateInfo, check_min_client_version,
+        check_setup_update as check_setup_update_inner, cleanup_old_setup_binary,
         default_port_config_path, default_port_install_dir, detect_installed_port,
-        install_verified_port, port_tag_meets_minimum, save_port_config,
+        install_setup_update as install_setup_update_inner, install_verified_port,
+        load_saved_port_config_primary, port_tag_meets_minimum, save_port_config,
+        save_port_config_full, write_port_portable_launcher_config,
     },
     preflight::{
-        CheckItem, OsSystemProvider, PreflightReport, VcppInstallResult,
-        collect_os_gpu_summary, download_and_install_vcpp, run_preflight_checks,
+        CheckItem, DriveInfo, OsSystemProvider, PreflightReport, VcppInstallResult,
+        collect_os_gpu_summary, derive_gta6_layout, download_and_install_vcpp,
+        list_fixed_drives, run_preflight_checks,
     },
 };
 use tauri::{AppHandle, Emitter, State};
@@ -48,6 +52,76 @@ fn load_current_machine_receipt() -> Option<ActivationReceipt> {
 #[tauri::command]
 fn get_initial_state() -> InitialWizardState {
     build_initial_wizard_state()
+}
+
+#[tauri::command]
+fn list_drives(required_bytes: Option<u64>) -> Vec<DriveInfo> {
+    list_fixed_drives(required_bytes.unwrap_or(0))
+}
+
+#[tauri::command]
+fn derive_target_layout(selected_path: String) -> serde_json::Value {
+    let (gta_root, game_dir, port_dir) = derive_gta6_layout(&selected_path);
+    serde_json::json!({
+        "gtaRoot": gta_root,
+        "gameDir": game_dir,
+        "portDir": port_dir,
+    })
+}
+
+#[tauri::command]
+fn get_audio_muted() -> bool {
+    load_saved_port_config_primary(&default_port_config_path())
+        .is_some_and(|c| c.audio_muted)
+}
+
+#[tauri::command]
+fn set_audio_muted(muted: bool) -> Result<bool, String> {
+    let saved = save_port_config_full(&default_port_config_path(), None, None, Some(muted))
+        .map_err(|e| e.to_string())?;
+    Ok(saved.audio_muted)
+}
+
+#[tauri::command]
+async fn check_setup_update(
+    state: State<'_, DownloaderRuntimeState>,
+) -> Result<SetupSelfUpdateInfo, String> {
+    check_setup_update_inner(
+        &state.client,
+        "https://api.github.com",
+        DEFAULT_SETUP_REPO,
+        SETUP_VERSION,
+        PORT_RELEASE_PUBLIC_KEY,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_setup_update(
+    app: AppHandle,
+    state: State<'_, DownloaderRuntimeState>,
+) -> Result<(), String> {
+    let info = check_setup_update_inner(
+        &state.client,
+        "https://api.github.com",
+        DEFAULT_SETUP_REPO,
+        SETUP_VERSION,
+        PORT_RELEASE_PUBLIC_KEY,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if !info.update_available {
+        return Ok(());
+    }
+    let updated_exe = install_setup_update_inner(&state.client, &info)
+        .await
+        .map_err(|e| e.to_string())?;
+    std::process::Command::new(&updated_exe)
+        .spawn()
+        .map_err(|e| format!("Failed launching updated setup: {e}"))?;
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -197,9 +271,7 @@ async fn install_port(
     let repo_name = repo
         .filter(|s| !s.trim().is_empty())
         .map(|r| {
-            if r.eq_ignore_ascii_case("Lhbsh12/dukkan-whiskey")
-                || r.eq_ignore_ascii_case("Lhbsh12/dukkan-port")
-            {
+            if r.eq_ignore_ascii_case("Lhbsh12/dukkan-port") {
                 DEFAULT_PORT_REPO.to_owned()
             } else {
                 r
@@ -479,11 +551,12 @@ fn finalize_port_config(
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(default_port_install_dir);
+        let _ = write_port_portable_launcher_config(&dir, gpath);
         let Some(candidate) = detect_installed_port(&dir) else {
             return Err(if language.eq_ignore_ascii_case("ar") {
-                "لم يتم العثور على مشغّل دكّان الألعاب بورت في مجلد التثبيت. ارجع للخطوة 4 واضغط «تثبيت دكّان الألعاب بورت» أولاً.".to_owned()
+                "لم يتم العثور على مشغّل دكّان الألعاب بورت في مجلد التثبيت. ارجع للخطوة 5 لإعادة التثبيت.".to_owned()
             } else {
-                "DukkanGames Port launcher was not found in the install folder. Go back to Step 4 and click Install DukkanGames Port first.".to_owned()
+                "DukkanGames Port launcher was not found in the install folder. Re-run Step 5 first.".to_owned()
             });
         };
         std::process::Command::new(&candidate)
@@ -557,9 +630,19 @@ fn open_external_url(url: String) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|_| {
+            cleanup_old_setup_binary();
+            Ok(())
+        })
         .manage(DownloaderRuntimeState::default())
         .invoke_handler(tauri::generate_handler![
             get_initial_state,
+            list_drives,
+            derive_target_layout,
+            get_audio_muted,
+            set_audio_muted,
+            check_setup_update,
+            install_setup_update,
             read_clipboard_text,
             activate_code,
             fetch_manifest_info,

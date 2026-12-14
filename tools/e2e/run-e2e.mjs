@@ -22,7 +22,7 @@ const KEYS_DIR = resolve('C:/DUKKAN/Private-Data/launcher-keys');
 
 const ADMIN_KEY = 'e2e-supervisor-admin-key-32-chars!!';
 const SIGNING_SECRET = 'e2e-launcher-receipt-secret-32-ch!!';
-const PORT_EXE = join(PORT_ROOT, 'launcher', 'src-tauri', 'target', 'release', 'larp-launcher.exe');
+const PORT_EXE = join(PORT_ROOT, 'launcher', 'src-tauri', 'target', 'release', 'DukkanGamesPort.exe');
 const PORT_KEY = join(KEYS_DIR, 'whiskey-release.key');
 const MANIFEST_KEY = join(KEYS_DIR, 'manifest-signing.key');
 
@@ -258,7 +258,7 @@ async function main() {
     execFileSync('powershell.exe', [
       '-NoProfile',
       '-Command',
-      `Copy-Item '${PORT_EXE}' '${join(ghStage, 'whiskey-launcher.exe')}'; Copy-Item '${join(PORT_ROOT, 'LICENSE')}' '${join(ghStage, 'LICENSE')}'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory('${ghStage}', '${join(ghDist, 'dukkangames-port-win64.zip')}')`
+      `Copy-Item '${PORT_EXE}' '${join(ghStage, 'DukkanGamesPort.exe')}'; Copy-Item '${join(PORT_ROOT, 'LICENSE')}' '${join(ghStage, 'LICENSE')}'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory('${ghStage}', '${join(ghDist, 'dukkangames-port-win64.zip')}')`
     ]);
     const zipHash = sha256File(join(ghDist, 'dukkangames-port-win64.zip'));
     const sumsPath = join(ghDist, 'SHA256SUMS.txt');
@@ -420,7 +420,7 @@ async function main() {
       '--game-path', downloadDir
     ]);
     assert.equal(installed.verifiedEd25519, true);
-    assert.ok(existsSync(join(portInstallDir, 'whiskey-launcher.exe')));
+    assert.ok(existsSync(join(portInstallDir, 'DukkanGamesPort.exe')));
     const cfgObj = JSON.parse(readFileSync(portCfgPath, 'utf8'));
     assert.equal(cfgObj.language, 'ar');
     assert.equal(cfgObj.gamePath, downloadDir);

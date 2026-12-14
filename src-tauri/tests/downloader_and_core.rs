@@ -946,7 +946,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     {
         let f = File::create(&zip_file).unwrap();
         let mut w = zip::ZipWriter::new(f);
-        w.start_file("whiskey-launcher.exe", SimpleFileOptions::default()).unwrap();
+        w.start_file("DukkanGamesPort.exe", SimpleFileOptions::default()).unwrap();
         w.write_all(b"MZ-MOCK-PORT").unwrap();
         w.finish().unwrap();
     }
@@ -1024,7 +1024,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     .await
     .unwrap();
     assert_eq!(installed.version, "v0.2.0-dukkangames.1");
-    assert!(port_dir.join("whiskey-launcher.exe").exists());
+    assert!(port_dir.join("DukkanGamesPort.exe").exists());
     assert!(port_dir.join(".quarantine").is_dir(), "Stale corrupt .part should be quarantined");
     let cfg_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert_eq!(cfg_json["language"], "ar");
@@ -1047,7 +1047,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     )
     .await;
     assert!(rej.is_err());
-    assert!(!bad_dir.join("whiskey-launcher.exe").exists());
+    assert!(!bad_dir.join("DukkanGamesPort.exe").exists());
     gh_srv.abort();
 }
 
@@ -1698,7 +1698,7 @@ async fn installer_rejects_replayed_signed_tag_header() {
     {
         let f = File::create(&zip_file).unwrap();
         let mut w = zip::ZipWriter::new(f);
-        w.start_file("whiskey-launcher.exe", SimpleFileOptions::default()).unwrap();
+        w.start_file("DukkanGamesPort.exe", SimpleFileOptions::default()).unwrap();
         w.write_all(b"MZ-OLD-RELEASE").unwrap();
         w.finish().unwrap();
     }
@@ -1773,7 +1773,7 @@ async fn installer_rejects_replayed_signed_tag_header() {
         err.to_string().contains("header"),
         "Expected signed header mismatch rejection, got: {err}"
     );
-    assert!(!out_dir.join("whiskey-launcher.exe").exists());
+    assert!(!out_dir.join("DukkanGamesPort.exe").exists());
 }
 
 #[tokio::test]
@@ -1929,19 +1929,18 @@ async fn verify_and_repair_reports_disk_full_and_rejects_fat32_cleanly() {
 }
 
 #[tokio::test]
-async fn initial_wizard_state_preserves_saved_and_legacy_game_path_and_async_hash_cancels() {
+async fn initial_wizard_state_preserves_saved_game_path_and_async_hash_cancels() {
     let tmp = tempfile::tempdir().unwrap();
     let existing_game = tmp.path().join("SavedGameDir");
     fs::create_dir_all(&existing_game).unwrap();
     let fallback_game = tmp.path().join("DefaultGameData");
     let primary_cfg = tmp.path().join("Port").join("config.json");
-    let legacy_cfg = tmp.path().join("Whiskey").join("config.json");
 
-    // Legacy Whiskey config preserves both language and existing gamePath
-    save_port_config(&legacy_cfg, Some("ar"), Some(&existing_game.to_string_lossy())).unwrap();
+    // Saved Port config preserves both language and existing gamePath
+    save_port_config(&primary_cfg, Some("ar"), Some(&existing_game.to_string_lossy())).unwrap();
     let (lang, dir) = resolve_initial_locale_and_game_dir(
         &primary_cfg,
-        &legacy_cfg,
+        &primary_cfg,
         "en".to_owned(),
         fallback_game.clone(),
     );
@@ -1952,7 +1951,7 @@ async fn initial_wizard_state_preserves_saved_and_legacy_game_path_and_async_has
     save_port_config(&primary_cfg, Some("en"), Some(&tmp.path().join("DeletedDrive").to_string_lossy())).unwrap();
     let (lang2, dir2) = resolve_initial_locale_and_game_dir(
         &primary_cfg,
-        &legacy_cfg,
+        &primary_cfg,
         "ar".to_owned(),
         fallback_game.clone(),
     );

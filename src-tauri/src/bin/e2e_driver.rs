@@ -57,7 +57,7 @@ async fn main() -> Result<()> {
             .await;
             println!("{}", serde_json::to_string(&res)?);
         }
-        "install-port" | "install-whiskey" => {
+        "install-port" => {
             let github_api = arg_val(&args, "--github-api").expect("--github-api required");
             let repo = arg_val(&args, "--repo").unwrap_or_else(|| DEFAULT_PORT_REPO.to_owned());
             let install_dir = PathBuf::from(arg_val(&args, "--install-dir").expect("--install-dir required"));

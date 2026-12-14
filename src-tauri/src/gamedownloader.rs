@@ -131,7 +131,7 @@ impl Default for DownloaderConfig {
     fn default() -> Self {
         Self {
             chunk_size: DEFAULT_CHUNK_SIZE,
-            max_concurrency: 4,
+            max_concurrency: 8,
             breaker_threshold: 3,
             breaker_cooldown: Duration::from_secs(600),
             backoff_base: Duration::from_secs(1),
@@ -156,6 +156,8 @@ pub struct DownloadProgressEvent {
     pub total_bytes: u64,
     pub active_host: String,
     pub stage: String,
+    pub speed_bps: u64,
+    pub eta_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -836,7 +838,28 @@ struct SharedTransferState<'a, F: FnMut(DownloadProgressEvent)> {
     mirror_switches: &'a mut u32,
     retry_count: &'a mut u32,
     last_host_used: &'a mut String,
+    rate_window_start: Instant,
+    rate_window_bytes: u64,
+    smoothed_speed_bps: f64,
+    last_journal_save: Instant,
     on_progress: &'a mut F,
+}
+
+fn write_game_meta(target_dir: &Path, manifest: &GameManifestV2) {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "gameId": manifest.game_id,
+        "dataVersion": manifest.data_version,
+        "rootsHash": manifest.roots_hash,
+        "updatedAtMs": ts_ms,
+    });
+    if let Ok(mut bytes) = serde_json::to_vec_pretty(&payload) {
+        bytes.push(b'\n');
+        let _ = atomic_write_bytes(&target_dir.join(".dukkan-game-meta.json"), &bytes);
+    }
 }
 
 async fn transfer_single_chunk<F>(
@@ -977,9 +1000,7 @@ where
             let mut stream_err = false;
             // If server ignored Range and returned 200 OK, its stream begins at byte 0.
             let mut stream_position = if is_full_body_fallback { 0u64 } else { req_start };
-            let mut bytes_since_journal = 0u64;
             let mut bytes_since_space_check = 0u64;
-            let mut last_journal_at = Instant::now();
             let mut last_progress_at = Instant::now() - Duration::from_secs(1);
 
             loop {
@@ -1042,11 +1063,7 @@ where
                         }
 
                         let write_pos = chunk_start + chunk_offset;
-                        bytes_since_journal = bytes_since_journal.saturating_add(written_now);
-                        let should_persist = bytes_since_journal >= 1024 * 1024
-                            || last_journal_at.elapsed() >= Duration::from_millis(1500);
-                        let should_emit = should_persist
-                            || last_progress_at.elapsed() >= Duration::from_millis(150)
+                        let should_emit = last_progress_at.elapsed() >= Duration::from_millis(160)
                             || (chunk_offset + written_now) >= chunk_total_len;
 
                         {
@@ -1069,6 +1086,7 @@ where
                             chunk_offset += written_now;
                             stream_position += written_now;
                             *guard.bytes_transferred = guard.bytes_transferred.saturating_add(written_now);
+                            guard.rate_window_bytes = guard.rate_window_bytes.saturating_add(written_now);
 
                             if let Some(entry) = guard.journal.files.get_mut(&mf.path) {
                                 entry.status = FileJournalStatus::Partial;
@@ -1085,16 +1103,32 @@ where
                                     .saturating_add(entry.chunk_progress.values().copied().sum::<u64>());
                             }
 
-                            if should_persist {
-                                let _ = guard.pfile.flush();
+                            if guard.last_journal_save.elapsed() >= Duration::from_secs(4) {
                                 let _ = save_journal(target_dir, guard.journal);
-                                bytes_since_journal = 0;
-                                last_journal_at = Instant::now();
+                                guard.last_journal_save = Instant::now();
                             }
 
                             if should_emit {
+                                let elapsed = guard.rate_window_start.elapsed();
+                                if elapsed >= Duration::from_millis(450) {
+                                    let inst_bps = (guard.rate_window_bytes as f64) / elapsed.as_secs_f64();
+                                    guard.smoothed_speed_bps = if guard.smoothed_speed_bps <= 1.0 {
+                                        inst_bps
+                                    } else {
+                                        guard.smoothed_speed_bps * 0.65 + inst_bps * 0.35
+                                    };
+                                    guard.rate_window_bytes = 0;
+                                    guard.rate_window_start = Instant::now();
+                                }
+                                let speed_bps = guard.smoothed_speed_bps.round().max(0.0) as u64;
                                 let committed =
                                     journal_committed_bytes_selected(guard.journal, guard.selected_paths);
+                                let remaining_bytes = total_manifest_bytes.saturating_sub(committed);
+                                let eta_seconds = if speed_bps > 1024 {
+                                    Some(remaining_bytes / speed_bps)
+                                } else {
+                                    None
+                                };
                                 (guard.on_progress)(DownloadProgressEvent {
                                     current_file: mf.path.clone(),
                                     files_done,
@@ -1103,6 +1137,8 @@ where
                                     total_bytes: total_manifest_bytes,
                                     active_host: host_key.clone(),
                                     stage: "downloading".to_owned(),
+                                    speed_bps,
+                                    eta_seconds,
                                 });
                                 last_progress_at = Instant::now();
                             }
@@ -1354,6 +1390,10 @@ where
                 mirror_switches,
                 retry_count,
                 last_host_used,
+                rate_window_start: Instant::now(),
+                rate_window_bytes: 0,
+                smoothed_speed_bps: 0.0,
+                last_journal_save: Instant::now(),
                 on_progress,
             });
 
@@ -1727,9 +1767,9 @@ where
                     host_used: sanitize_host_label(&last_host_used),
                     quarantined_files,
                     deficit_bytes: None,
-                    message_en: "Could not complete full download. Check your internet connection and click Resume, or try Essential Files Only, Verify / Repair Files, I Already Have the Files, or Offline Bundle."
+                    message_en: "Could not complete the download. Check your internet connection and click Resume or Repair Files."
                         .to_owned(),
-                    message_ar: "تعذر إكمال التحميل الكامل. يمكنك تجربة تحميل الملفات الأساسية فقط، أو الإصلاح، أو اختيار مجلد محلي جاهز."
+                    message_ar: "تعذر إكمال التحميل. تأكد من اتصالك بالإنترنت ثم اضغط «استئناف» أو «إصلاح الملفات»."
                         .to_owned(),
                 }),
             };
@@ -1780,6 +1820,10 @@ where
         .await;
     }
 
+    if status == "completed" {
+        write_game_meta(target_dir, manifest);
+    }
+
     on_progress(DownloadProgressEvent {
         current_file: String::new(),
         files_done: total_files,
@@ -1788,6 +1832,8 @@ where
         total_bytes: selected_total_bytes,
         active_host: clean_host.clone(),
         stage: "done".to_owned(),
+        speed_bps: 0,
+        eta_seconds: Some(0),
     });
 
     Ok(DownloadOutcome {
@@ -1920,6 +1966,8 @@ where
             total_bytes: manifest.total_bytes,
             active_host: sanitize_host_label(&last_host),
             stage: "verifying".to_owned(),
+            speed_bps: 0,
+            eta_seconds: None,
         });
         if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
             cancelled = true;
@@ -2042,6 +2090,8 @@ where
             "done"
         }
         .to_owned(),
+        speed_bps: 0,
+        eta_seconds: None,
     });
 
     if let Some(ref mut j) = journal {
@@ -2049,6 +2099,9 @@ where
     }
 
     let ok = !cancelled && disk_full_deficit.is_none() && missing_unrepaired == 0;
+    if ok {
+        write_game_meta(target_dir, manifest);
+    }
     let verify_result = if cancelled {
         "cancelled".to_owned()
     } else if !ok {
@@ -2351,6 +2404,8 @@ where
             total_bytes: manifest.total_bytes,
             active_host: "offline-bundle".to_owned(),
             stage: "importing".to_owned(),
+            speed_bps: 0,
+            eta_seconds: None,
         });
         if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
             cancelled = true;
@@ -2467,6 +2522,8 @@ where
         total_bytes: manifest.total_bytes,
         active_host: "offline-bundle".to_owned(),
         stage: if cancelled || disk_full_deficit.is_some() { "paused" } else { "done" }.to_owned(),
+        speed_bps: 0,
+        eta_seconds: None,
     });
 
     save_journal(target_dir, &mut journal)?;

@@ -32,14 +32,13 @@ Because the development workstation does not have a local VM hypervisor (`Hyper-
      New-VHD -Path C:\fat32-test.vhdx -SizeBytes 100MB -Dynamic | Mount-VHD -Passthru | Initialize-Disk -PartitionStyle MBR -PassThru | New-Partition -AssignDriveLetter -UseMaximumSize | Format-Volume -FileSystem FAT32 -Confirm:$false
      ```
    - Point Screen 3's target folder to that FAT32 drive -> confirm red FAT32 4 GB rejection message blocks proceeding until switched back to an NTFS folder.
-5. **Verified DukkanGames Port Install & Bilingual Boot (Screen 4 & 6)**
-   - Run Step 4 -> confirm `whiskey-launcher.exe` + `config.json` extract cleanly to `%LocalAppData%\DukkanGames\Port` and `DukkanGames Port.lnk` Desktop / Start Menu shortcuts work.
-6. **Hardened Data Download, Resume & Mirror Failover (Screen 5)**
+5. **Verified DukkanGames Port Install & Bilingual Boot (Step 5)**
+   - Run Step 5 -> confirm `DukkanGamesPort.exe` + `DukkanGamesEngine.exe` + `launcher-config.json` extract cleanly to `<Drive>\GTA 6\DukkanGames Port`, `%LocalAppData%\DukkanGames\Port\config.json` saves `gamePath` (`<Drive>\GTA 6\Game Files`), and `DukkanGames Port.lnk` Desktop / Start Menu shortcuts work.
+6. **Hardened Data Download, Resume & Mirror Failover (Step 4)**
    - Start download from hosted `data-manifest.json`, terminate `DukkanGamesLauncher.exe` via Task Manager mid-download, relaunch and click **Resume** -> verify `.part` + `download-state.json` continue cleanly without resetting to 0%.
    - Simulate primary mirror outage on the VM via Windows Firewall:
      ```powershell
      New-NetFirewallRule -DisplayName "Dukkan-E2E-Block-Primary" -Direction Outbound -RemoteAddress "<PRIMARY_CDN_IP>" -Action Block
      ```
    - Observe automatic circuit-breaker failover to fallback mirror completing cleanly (`Remove-NetFirewallRule -DisplayName "Dukkan-E2E-Block-Primary"` afterwards).
-   - Corrupt 1 byte in one downloaded file with PowerShell/HxD -> click **Verify / Repair Data** -> verify bad copy moves to `.quarantine/` and clean copy refetches.
-   - Pick an offline/existing folder in **I Already Have the Files** -> confirm `gamePath` persists in `Port/config.json` and launches **DukkanGames Port** in the selected language (`ar`/`en`) with signed self-update check ready.
+   - Corrupt 1 byte in one downloaded file with PowerShell/HxD -> click **Repair Files** -> verify bad copy moves to `.quarantine/` and clean copy refetches.

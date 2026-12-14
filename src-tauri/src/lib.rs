@@ -27,10 +27,10 @@ use crate::{
     },
     installer::{
         DEFAULT_PORT_REPO, SETUP_VERSION, default_game_data_dir, default_port_config_path,
-        default_port_install_dir, detect_installed_port, legacy_whiskey_config_path,
-        load_saved_port_config, save_port_config,
+        default_port_install_dir, detect_installed_port, load_saved_port_config_primary,
+        save_port_config,
     },
-    preflight::{FilesystemChecker, is_fat32_or_fat},
+    preflight::{FilesystemChecker, derive_gta6_layout, is_fat32_or_fat, list_fixed_drives},
 };
 
 pub struct DownloaderRuntimeState {
@@ -42,6 +42,8 @@ impl Default for DownloaderRuntimeState {
     fn default() -> Self {
         let client = Client::builder()
             .user_agent(format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -114,6 +116,7 @@ pub fn read_windows_clipboard_text() -> ClipboardReadResult {
 #[serde(rename_all = "camelCase")]
 pub struct InitialWizardState {
     pub detected_locale: String,
+    pub audio_muted: bool,
     pub setup_version: String,
     pub default_api_base: String,
     pub default_port_repo: String,
@@ -461,13 +464,13 @@ pub fn exe_directory() -> PathBuf {
 
 pub fn resolve_initial_locale_and_game_dir(
     config_path: &Path,
-    legacy_path: &Path,
+    _legacy_path: &Path,
     os_locale: String,
     fallback_game_dir: PathBuf,
 ) -> (String, PathBuf) {
     let mut detected_locale = os_locale;
     let mut game_dir = fallback_game_dir;
-    if let Some(saved) = load_saved_port_config(config_path, legacy_path) {
+    if let Some(saved) = load_saved_port_config_primary(config_path) {
         detected_locale = saved.language;
         if !saved.game_path.is_empty() {
             let candidate = PathBuf::from(&saved.game_path);
@@ -481,39 +484,57 @@ pub fn resolve_initial_locale_and_game_dir(
 
 pub fn build_initial_wizard_state() -> InitialWizardState {
     let config_path = default_port_config_path();
+    let saved_cfg = load_saved_port_config_primary(&config_path);
+    let audio_muted = saved_cfg.as_ref().is_some_and(|c| c.audio_muted);
+    let drives = list_fixed_drives(0);
+    let default_drive_game = drives
+        .iter()
+        .find(|d| d.recommended)
+        .or_else(|| drives.first())
+        .map(|d| PathBuf::from(&d.game_dir))
+        .unwrap_or_else(default_game_data_dir);
+    let default_drive_port = drives
+        .iter()
+        .find(|d| d.recommended)
+        .or_else(|| drives.first())
+        .map(|d| PathBuf::from(&d.port_dir))
+        .unwrap_or_else(default_port_install_dir);
+
     let (detected_locale, initial_game_data_dir) = resolve_initial_locale_and_game_dir(
         &config_path,
-        &legacy_whiskey_config_path(),
+        &config_path,
         detect_windows_locale(),
-        default_game_data_dir(),
+        default_drive_game,
     );
+    let (_, _, computed_port_dir) = derive_gta6_layout(&initial_game_data_dir.to_string_lossy());
+    let port_dir = if !computed_port_dir.is_empty() {
+        PathBuf::from(computed_port_dir)
+    } else {
+        default_drive_port
+    };
 
     let cached = collect_fingerprint()
         .ok()
         .and_then(|fp| load_cached_activation(&default_activation_cache_path(), &fp.machine_hash));
 
     let offline_bundle = detect_offline_bundle(&exe_directory(), MANIFEST_PUBLIC_KEY);
-    let port_dir = default_port_install_dir();
     let is_port_installed = detect_installed_port(&port_dir).is_some();
 
     InitialWizardState {
         detected_locale,
+        audio_muted,
         setup_version: SETUP_VERSION.to_owned(),
         default_api_base: DEFAULT_API_BASE.to_owned(),
         default_port_repo: DEFAULT_PORT_REPO.to_owned(),
         default_port_dir: port_dir.to_string_lossy().into_owned(),
         is_port_installed,
         default_game_data_dir: initial_game_data_dir.to_string_lossy().into_owned(),
-        // Section 8 Owner Fill-In: update default hosted manifest URL if using a custom R2/CDN hostname.
         default_manifest_url: "https://cdn.dukkangames.com/data/data-manifest.json".to_owned(),
         has_cached_activation: cached.is_some(),
         cached_code_prefix: cached.as_ref().map(|c| c.code_prefix.clone()),
         cached_activated_at: cached.as_ref().map(|c| c.activated_at.clone()),
         cached_release_repo: cached.as_ref().map(|c| {
-            // Upgrade legacy cached repo pointers automatically to dukkangames-port
-            if c.release.repo.eq_ignore_ascii_case("Lhbsh12/dukkan-whiskey")
-                || c.release.repo.eq_ignore_ascii_case("Lhbsh12/dukkan-port")
-            {
+            if c.release.repo.eq_ignore_ascii_case("Lhbsh12/dukkan-port") {
                 DEFAULT_PORT_REPO.to_owned()
             } else {
                 c.release.repo.clone()

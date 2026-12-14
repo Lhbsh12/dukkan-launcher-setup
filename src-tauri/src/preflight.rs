@@ -299,6 +299,165 @@ pub async fn download_and_install_vcpp() -> Result<VcppInstallResult> {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DriveInfo {
+    pub letter: String,
+    pub root_path: String,
+    pub label: String,
+    pub filesystem: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub is_ntfs: bool,
+    pub enough_space: bool,
+    pub recommended: bool,
+    pub has_existing_game: bool,
+    pub gta_root: String,
+    pub game_dir: String,
+    pub port_dir: String,
+}
+
+/// Normalizes a chosen drive root or base folder into `<Base>\GTA 6\Game Files` and
+/// `<Base>\GTA 6\DukkanGames Port`, strictly preventing `GTA 6\GTA 6` double nesting.
+pub fn derive_gta6_layout(selected: &str) -> (String, String, String) {
+    let trimmed = selected.trim().trim_end_matches(['\\', '/']);
+    let normalized = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\")
+    } else if trimmed.is_empty() {
+        "C:\\".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let lower = normalized.replace('/', "\\").to_ascii_lowercase();
+    let root_no_slash = normalized.replace('/', "\\").trim_end_matches('\\').to_owned();
+    let gta_root = if lower.ends_with("\\game files") || lower.ends_with("\\dukkangames port") {
+        Path::new(&root_no_slash)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{root_no_slash}\\GTA 6"))
+    } else if lower.ends_with("\\gta 6") || lower.ends_with("\\gta6") {
+        root_no_slash
+    } else {
+        format!("{root_no_slash}\\GTA 6")
+    };
+    let game_dir = format!("{gta_root}\\Game Files");
+    let port_dir = format!("{gta_root}\\DukkanGames Port");
+    (gta_root, game_dir, port_dir)
+}
+
+#[cfg(windows)]
+pub fn list_fixed_drives(required_bytes: u64) -> Vec<DriveInfo> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::Storage::FileSystem::{
+            GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+        },
+        core::PCWSTR,
+    };
+
+    const DRIVE_FIXED_VAL: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let sys_drive = std::env::var("SystemDrive")
+        .unwrap_or_else(|_| "C:".to_owned())
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+
+    let mut drives = Vec::new();
+    for i in 0..26u32 {
+        if (mask & (1 << i)) == 0 {
+            continue;
+        }
+        let letter_char = (b'A' + (i as u8)) as char;
+        let root_path = format!("{letter_char}:\\");
+        let wide_root: Vec<u16> = Path::new(&root_path)
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dtype = unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) };
+        if dtype != DRIVE_FIXED_VAL {
+            continue;
+        }
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        if unsafe { GetDiskFreeSpaceExW(PCWSTR(wide_root.as_ptr()), Some(&mut avail), Some(&mut total), None) }.is_err() {
+            continue;
+        }
+        let mut vol_buf = vec![0u16; 128];
+        let mut fs_buf = vec![0u16; 64];
+        let mut label = String::new();
+        let mut filesystem = "NTFS".to_owned();
+        if unsafe {
+            GetVolumeInformationW(
+                PCWSTR(wide_root.as_ptr()),
+                Some(&mut vol_buf),
+                None,
+                None,
+                None,
+                Some(&mut fs_buf),
+            )
+        }
+        .is_ok()
+        {
+            label = String::from_utf16_lossy(&vol_buf)
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned();
+            let fs_str = String::from_utf16_lossy(&fs_buf)
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned();
+            if !fs_str.is_empty() {
+                filesystem = fs_str;
+            }
+        }
+        let is_ntfs = !is_fat32_or_fat(&filesystem);
+        let needed = required_space_with_headroom(required_bytes);
+        let (gta_root, game_dir, port_dir) = derive_gta6_layout(&root_path);
+        let has_existing_game = Path::new(&game_dir).join("game_scarlett_master.exe").is_file();
+        let enough_space = has_existing_game || needed == 0 || avail >= needed;
+
+        drives.push(DriveInfo {
+            letter: format!("{letter_char}:"),
+            root_path,
+            label,
+            filesystem,
+            free_bytes: avail,
+            total_bytes: total,
+            is_ntfs,
+            enough_space,
+            recommended: false,
+            has_existing_game,
+            gta_root,
+            game_dir,
+            port_dir,
+        });
+    }
+
+    // Pick best recommended drive: existing game > eligible non-system drive > eligible system drive
+    let best_idx = drives
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.is_ntfs && d.enough_space)
+        .max_by_key(|(_, d)| {
+            let existing_bonus = if d.has_existing_game { 2u8 } else { 0u8 };
+            let non_sys = if !d.letter.starts_with(sys_drive) { 1u8 } else { 0u8 };
+            (existing_bonus, non_sys, d.free_bytes)
+        })
+        .map(|(idx, _)| idx);
+    if let Some(idx) = best_idx {
+        drives[idx].recommended = true;
+    }
+    drives
+}
+
+#[cfg(not(windows))]
+pub fn list_fixed_drives(_required_bytes: u64) -> Vec<DriveInfo> {
+    Vec::new()
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreflightReport {
     pub can_proceed: bool,
     pub os_summary: String,
@@ -1093,5 +1252,29 @@ mod tests {
         let fail = classify_vcpp_exit_code(1603);
         assert!(!fail.ok && !fail.cancelled);
         assert!(fail.message_en.contains("1603"));
+    }
+
+    #[test]
+    fn derive_gta6_layout_never_double_nests_folders() {
+        assert_eq!(
+            derive_gta6_layout("G:\\"),
+            ("G:\\GTA 6".to_owned(), "G:\\GTA 6\\Game Files".to_owned(), "G:\\GTA 6\\DukkanGames Port".to_owned())
+        );
+        assert_eq!(
+            derive_gta6_layout("G:"),
+            ("G:\\GTA 6".to_owned(), "G:\\GTA 6\\Game Files".to_owned(), "G:\\GTA 6\\DukkanGames Port".to_owned())
+        );
+        assert_eq!(
+            derive_gta6_layout("G:\\GTA 6"),
+            ("G:\\GTA 6".to_owned(), "G:\\GTA 6\\Game Files".to_owned(), "G:\\GTA 6\\DukkanGames Port".to_owned())
+        );
+        assert_eq!(
+            derive_gta6_layout("G:\\GTA 6\\Game Files\\"),
+            ("G:\\GTA 6".to_owned(), "G:\\GTA 6\\Game Files".to_owned(), "G:\\GTA 6\\DukkanGames Port".to_owned())
+        );
+        assert_eq!(
+            derive_gta6_layout("D:\\Games"),
+            ("D:\\Games\\GTA 6".to_owned(), "D:\\Games\\GTA 6\\Game Files".to_owned(), "D:\\Games\\GTA 6\\DukkanGames Port".to_owned())
+        );
     }
 }

@@ -65,11 +65,26 @@ jobs:
             Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate signed SHA256SUMS.txt
         shell: pwsh
+        env:
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
           $hash = (Get-FileHash dist/DukkanGamesLauncher.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash *DukkanGamesLauncher.exe" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { 'v2.1.0' }
+          $manifest = "# DukkanGames Launcher $($env:GITHUB_REPOSITORY) $tag`n$hash  DukkanGamesLauncher.exe`n"
+          [IO.File]::WriteAllText((Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'), $manifest, [Text.UTF8Encoding]::new($false))
+          if ($env:RELEASE_SIGNING_PRIVATE_KEY) {
+            node -e "
+              import('node:fs').then(({readFileSync, writeFileSync}) =>
+                import('node:crypto').then(({createPrivateKey, sign}) => {
+                  const key = createPrivateKey(process.env.RELEASE_SIGNING_PRIVATE_KEY);
+                  const sig = sign(null, readFileSync('dist/SHA256SUMS.txt'), key).toString('hex');
+                  writeFileSync('dist/SHA256SUMS.txt.sig', sig + '\n', 'utf8');
+                })
+              );
+            "
+          }
 
       - name: Publish Release artifacts on tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -78,3 +93,4 @@ jobs:
           files: |
             dist/DukkanGamesLauncher.exe
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig

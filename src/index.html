@@ -1,339 +1,258 @@
 <!DOCTYPE html>
 <html lang="en" dir="ltr">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DukkanGames Launcher</title>
-  <link rel="stylesheet" href="styles/theme.css">
-</head>
-<body>
-  <div class="wizard-shell">
-    <header class="wizard-header">
-      <div class="brand">
-        <div class="brand-logo-wrap">
-          <img src="assets/logo.png" alt="Dukkan Games" width="30" height="30">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DukkanGames Setup</title>
+    <link rel="stylesheet" href="styles/theme.css" />
+  </head>
+  <body>
+    <div class="window-frame" id="windowFrame">
+      <header class="titlebar" data-tauri-drag-region>
+        <div class="titlebar-left" data-tauri-drag-region>
+          <img class="titlebar-logo" src="assets/logo.png" alt="" aria-hidden="true" />
+          <span class="titlebar-title" data-tauri-drag-region>DukkanGames Setup</span>
+          <span class="version-pill" id="versionPill">v2.1.0</span>
         </div>
-        <div class="brand-text-col">
-          <strong data-i18n="appTitle">DukkanGames Launcher</strong>
-          <div class="brand-meta-row">
-            <span class="version-pill" id="setup-version-badge">v2.0.0</span>
-            <button type="button" class="brand-site-link" id="btn-header-site" dir="ltr" data-i18n="siteLinkLabel">dukkangames.com ↗</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="header-tools">
-        <ol class="step-pills" id="step-pills" aria-label="Setup steps"></ol>
-        <button type="button" class="btn btn-whatsapp btn-sm" id="btn-header-whatsapp" data-i18n="headerHelp">WhatsApp Help ↗</button>
-        <div class="lang-switch" id="lang-switch-group" role="group" aria-label="Language selector">
-          <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
-          <button type="button" class="lang-btn" data-lang="ar" lang="ar" aria-pressed="false">العربية</button>
-        </div>
-      </div>
-    </header>
-
-    <main class="wizard-main">
-      <!-- Screen 1: Language & Welcome -->
-      <section class="screen-card" data-screen="1">
-        <div class="eyebrow" data-i18n="s1Eyebrow">Step 1 of 6</div>
-        <h1 tabindex="-1" data-i18n="s1Title">Welcome to Dukkan Games</h1>
-        <p class="lead" data-i18n="s1Lead">We will set up DukkanGames Port and your game files in a few easy clicks. Choose your language to begin:</p>
-
-        <div class="choice-grid">
-          <button type="button" class="choice-card" id="welcome-lang-ar" lang="ar" dir="rtl" aria-pressed="false">
-            <strong>العربية</strong>
-            <span>واجهة عربية سهلة وواضحة خطوة بخطوة</span>
+        <div class="titlebar-actions">
+          <button type="button" class="pill-btn" id="btnSetupUpdate" hidden>
+            <span class="dot-live"></span>
+            <span id="txtSetupUpdate">Update Setup</span>
           </button>
-          <button type="button" class="choice-card" id="welcome-lang-en" lang="en" dir="ltr" aria-pressed="true">
-            <strong>English</strong>
-            <span>Simple step-by-step English setup</span>
+          <button type="button" class="pill-btn" id="btnLangToggle">العربية</button>
+          <button type="button" class="pill-btn" id="btnSupportHeader" title="WhatsApp Help">
+            <span id="txtSupportHeader">WhatsApp Help</span>
           </button>
-        </div>
-
-        <ol class="quick-overview">
-          <li data-i18n="s1StepA">1. Enter your activation code from Dukkan</li>
-          <li data-i18n="s1StepB">2. Install the DukkanGames Port launcher automatically</li>
-          <li data-i18n="s1StepC">3. Download your game files (or pick your existing folder) &amp; Play!</li>
-        </ol>
-
-        <div class="info-banner">
-          <p data-i18n="s1SecurityNote">Official Dukkan files — checked automatically for safety before opening.</p>
-          <button type="button" class="link-btn" id="btn-smartscreen-welcome" data-i18n="openSmartScreenGuide">Setup &amp; SmartScreen Guide ↗</button>
-        </div>
-
-        <div class="status-box" id="welcome-status" role="status" aria-live="polite" hidden>
-          <p id="welcome-status-text"></p>
-        </div>
-
-        <div class="screen-actions">
-          <span></span>
-          <button type="button" class="btn btn-primary btn-lg" data-next="2" data-i18n="btnStart">Start Setup</button>
-        </div>
-      </section>
-
-      <!-- Screen 2: 1-PC Activation Code -->
-      <section class="screen-card" data-screen="2" hidden>
-        <div class="eyebrow" data-i18n="s2Eyebrow">Step 2 of 6</div>
-        <h1 tabindex="-1" data-i18n="s2Title">Enter Your Activation Code</h1>
-        <p class="lead" data-i18n="s2Lead">Paste the code you received from Dukkan on WhatsApp or your order page. Each code works on 1 PC (and can always be reused on this same PC).</p>
-
-        <div class="banner banner-success" id="cached-activation-banner" hidden>
-          <div>
-            <strong id="cached-activation-title"></strong>
-            <p id="cached-activation-detail"></p>
-          </div>
-          <button type="button" class="btn btn-primary" id="btn-use-cached" data-i18n="btnUseCached">Continue Now</button>
-        </div>
-
-        <form id="activation-form" class="field-stack" novalidate>
-          <label for="activation-code-input" data-i18n="codeLabel">Activation Code</label>
-          <div class="input-row">
-            <input id="activation-code-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" enterkeyhint="done" maxlength="24" placeholder="DKN-XXXX-XXXX-XXXX" dir="ltr" aria-invalid="false" aria-describedby="activation-code-hint">
-            <button type="button" class="btn btn-muted" id="btn-paste-code" data-i18n="btnPasteCode">Paste Code</button>
-            <button type="submit" class="btn btn-primary" id="btn-activate" data-i18n="btnActivate">Activate</button>
-          </div>
-          <p class="hint" id="activation-code-hint" aria-live="polite" data-i18n="codeHint">Tip: You can copy the whole WhatsApp message and click Paste — we extract the code automatically.</p>
-        </form>
-
-        <div class="status-box" id="activation-status" role="status" aria-live="polite" hidden>
-          <p id="activation-status-text"></p>
-          <div class="button-wrap">
-            <button type="button" class="btn btn-primary" id="btn-activation-continue-inline" hidden data-i18n="btnContinue">Continue</button>
-            <button type="button" class="btn btn-whatsapp" id="btn-activation-whatsapp" hidden data-i18n="btnContactWhatsApp">Message WhatsApp Support ↗</button>
+          <button type="button" class="icon-btn" id="btnAudioToggle" aria-pressed="false" title="Mute music">
+            <svg id="icoAudioOn" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2H5l3.5-2.8v9.2L5 9.8H2.5V6.2Z"/><path d="M11 5.6a3.5 3.5 0 0 1 0 4.8"/><path d="M13 3.9a6 6 0 0 1 0 8.2"/></svg>
+            <svg id="icoAudioOff" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M2.5 6.2H5l3.5-2.8v9.2L5 9.8H2.5V6.2Z"/><path d="m11 6 3.5 4M14.5 6 11 10"/></svg>
+          </button>
+          <div class="win-controls">
+            <button type="button" class="win-btn" id="btnWinMin" aria-label="Minimize">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M3.5 8.5h9"/></svg>
+            </button>
+            <button type="button" class="win-btn close" id="btnWinClose" aria-label="Close">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="m4 4 8 8M12 4l-8 8"/></svg>
+            </button>
           </div>
         </div>
+      </header>
 
-        <div class="screen-actions">
-          <button type="button" class="btn btn-muted" data-prev="1" data-i18n="btnBack">Back</button>
-          <button type="button" class="btn btn-primary" id="btn-s2-next" data-next="3" disabled data-i18n="btnContinue">Continue</button>
-        </div>
-      </section>
-
-      <!-- Screen 3: System Check / Pre-flight -->
-      <section class="screen-card" data-screen="3" hidden>
-        <div class="eyebrow" data-i18n="s3Eyebrow">Step 3 of 6</div>
-        <h1 tabindex="-1" data-i18n="s3Title">Quick PC &amp; Space Check</h1>
-        <p class="lead" data-i18n="s3Lead">We are checking your Windows PC and making sure your chosen drive has enough space.</p>
-
-        <div class="drive-summary-box">
-          <div class="drive-summary-copy">
-            <span class="small-label" data-i18n="gameFolderLabel">Where to save the game</span>
-            <code id="preflight-dir-display" class="path-display" dir="ltr"></code>
-          </div>
-          <div class="button-wrap">
-            <button type="button" class="btn btn-muted" id="btn-browse-data-s3" data-i18n="btnChangeDrive">Change Drive / Folder…</button>
-            <button type="button" class="btn btn-muted" id="btn-recheck" data-i18n="btnRecheck">Re-check</button>
-          </div>
-          <input id="preflight-data-dir" type="hidden">
-        </div>
-
-        <div id="preflight-loading" class="info-banner" role="status" aria-live="polite" hidden>
-          <p data-i18n="preflightChecking">Checking your PC…</p>
-        </div>
-
-        <div id="preflight-list" class="check-list"></div>
-
-        <div class="status-box" id="preflight-status" role="status" aria-live="polite" hidden>
-          <p id="preflight-status-text"></p>
-        </div>
-
-        <div class="screen-actions">
-          <button type="button" class="btn btn-muted" data-prev="2" data-i18n="btnBack">Back</button>
-          <button type="button" class="btn btn-primary" id="btn-s3-next" data-next="4" disabled data-i18n="btnContinue">Continue</button>
-        </div>
-      </section>
-
-      <!-- Screen 4: Install / Update DukkanGames Port -->
-      <section class="screen-card" data-screen="4" hidden>
-        <div class="eyebrow" data-i18n="s4Eyebrow">Step 4 of 6</div>
-        <h1 tabindex="-1" data-i18n="s4Title">Install DukkanGames Port</h1>
-        <p class="lead" data-i18n="s4Lead">Click the button below to automatically download and install the DukkanGames Port launcher and add a shortcut to your Desktop.</p>
-
-        <div class="banner banner-success" id="port-already-banner" hidden>
-          <div>
-            <strong data-i18n="portAlreadyTitle">DukkanGames Port is already installed</strong>
-            <p data-i18n="portAlreadyDetail">You can click Continue below, or click Reinstall / Update to get the newest version.</p>
-          </div>
-        </div>
-
-        <label class="checkbox-row">
-          <input type="checkbox" id="chk-shortcuts" checked>
-          <span data-i18n="shortcutsLabel">Put a DukkanGames Port icon on my Desktop &amp; Start Menu</span>
-        </label>
-
-        <div class="progress-panel">
-          <progress id="port-progress-bar" class="native-progress" max="100" value="0" aria-labelledby="port-progress-stage"></progress>
-          <div class="progress-meta">
-            <span id="port-progress-stage">Ready</span>
-            <span id="port-progress-pct">0%</span>
-          </div>
-        </div>
-
-        <div class="inline-actions">
-          <button type="button" class="btn btn-primary btn-lg" id="btn-install-port" data-i18n="btnInstallPort">Install DukkanGames Port</button>
-        </div>
-
-        <div class="status-box" id="port-status" role="status" aria-live="polite" hidden>
-          <p id="port-status-text"></p>
-        </div>
-
-        <details class="advanced-panel">
-          <summary data-i18n="advancedInstallSummary">Change install folder (Optional)</summary>
-          <div class="field-stack advanced-inner">
-            <label for="port-install-dir" data-i18n="portDirLabel">Install Folder</label>
-            <div class="input-row">
-              <input id="port-install-dir" type="text" dir="ltr">
-              <button type="button" class="btn btn-muted" id="btn-browse-port" data-i18n="btnBrowse">Browse…</button>
+      <div class="studio-shell">
+        <aside class="showcase-rail">
+          <div class="art-card">
+            <img class="art-card-img" src="assets/gta-vi-hero.webp" alt="Grand Theft Auto VI" />
+            <div class="art-card-shade"></div>
+            <div class="art-card-copy">
+              <span class="vice-chip" id="txtShowcaseChip">GRAND THEFT AUTO VI · PC</span>
+              <strong class="art-title" id="txtShowcaseTitle">Ready in 5 Quick Steps</strong>
             </div>
           </div>
-        </details>
 
-        <div class="screen-actions">
-          <button type="button" class="btn btn-muted" data-prev="3" data-i18n="btnBack">Back</button>
-          <button type="button" class="btn btn-primary" id="btn-s4-next" data-next="5" disabled data-i18n="btnContinue">Continue</button>
-        </div>
-      </section>
+          <ol class="rail-steps" id="stepperRail" aria-label="Setup steps">
+            <li class="rail-step is-active" data-step="1">
+              <span class="step-dot">1</span>
+              <span class="step-label" id="lblStep1">Language</span>
+            </li>
+            <li class="rail-step" data-step="2">
+              <span class="step-dot">2</span>
+              <span class="step-label" id="lblStep2">Activation Code</span>
+            </li>
+            <li class="rail-step" data-step="3">
+              <span class="step-dot">3</span>
+              <span class="step-label" id="lblStep3">PC Check &amp; Drive</span>
+            </li>
+            <li class="rail-step" data-step="4">
+              <span class="step-dot">4</span>
+              <span class="step-label" id="lblStep4">Download Game</span>
+            </li>
+            <li class="rail-step" data-step="5">
+              <span class="step-dot">5</span>
+              <span class="step-label" id="lblStep5">Port &amp; Play</span>
+            </li>
+          </ol>
 
-      <!-- Screen 5: Get Your Game Data (Component D) -->
-      <section class="screen-card" data-screen="5" hidden>
-        <div class="eyebrow" data-i18n="s5Eyebrow">Step 5 of 6</div>
-        <h1 tabindex="-1" data-i18n="s5Title">Get Your Game Files</h1>
-        <p class="lead" data-i18n="s5Lead">Choose one of the two options below. Most customers should click Download Automatically.</p>
+          <button type="button" class="rail-guide-link" id="btnGuideHeader">dukkangames.com/launcher-guide ↗</button>
+        </aside>
 
-        <div class="banner banner-info" id="offline-bundle-banner" hidden>
-          <div>
-            <strong data-i18n="offlineDetectedTitle">Offline Game Package Ready</strong>
-            <p id="offline-bundle-meta"></p>
-          </div>
-          <button type="button" class="btn btn-primary" id="btn-import-offline-detected" data-i18n="btnImportOffline">Import Package Now</button>
-        </div>
+        <main class="wizard-stage">
+          <!-- STEP 1: Language & Welcome -->
+          <section class="step-pane" id="step-1" aria-labelledby="s1Title">
+            <div class="pane-head">
+              <span class="kicker" id="s1Kicker">WELCOME TO DUKKAN GAMES</span>
+              <h1 id="s1Title">Choose Your Language</h1>
+              <p class="lead" id="s1Lead">Fast, automatic GTA VI PC installation — no complicated steps.</p>
+            </div>
+            <div class="lang-cards">
+              <button type="button" class="choice-card" id="cardEn" data-lang="en">
+                <div class="choice-top">
+                  <strong>English</strong>
+                  <span class="choice-tag">LTR</span>
+                </div>
+                <small>English setup &amp; launcher interface</small>
+              </button>
+              <button type="button" class="choice-card" id="cardAr" data-lang="ar">
+                <div class="choice-top">
+                  <strong>العربية</strong>
+                  <span class="choice-tag">RTL</span>
+                </div>
+                <small>واجهة تثبيت وتشغيل عربية بالكامل</small>
+              </button>
+            </div>
+            <div class="pane-spacer"></div>
+            <div class="pane-footer">
+              <button type="button" class="btn btn-primary btn-lg" id="btnNext1">Continue →</button>
+            </div>
+          </section>
 
-        <div class="two-cards">
-          <!-- Card 1: Automatic Download from Dukkan -->
-          <article class="mode-card mode-card-primary">
-            <span class="recommended-tag" data-i18n="recommendedBadge">Recommended</span>
-            <h2 data-i18n="cardDownloadTitle">Download Automatically</h2>
-            <p class="card-desc" data-i18n="cardDownloadDesc">Click Start and wait. If your internet disconnects or your PC restarts, it safely continues right where it stopped.</p>
+          <!-- STEP 2: Activation Code -->
+          <section class="step-pane" id="step-2" aria-labelledby="s2Title" hidden>
+            <div class="pane-head">
+              <span class="kicker" id="s2Kicker">STEP 2 OF 5</span>
+              <h1 id="s2Title">Enter Your Activation Code</h1>
+              <p class="lead" id="s2Lead">Paste the DKN code from your Dukkan Games order or receipt.</p>
+            </div>
+            <div class="glass-card">
+              <label class="field-label" for="inputCode" id="lblCode">Activation Code</label>
+              <div class="input-row">
+                <input type="text" id="inputCode" class="code-input" placeholder="DKN-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" />
+                <button type="button" class="btn btn-ghost" id="btnPasteCode">Paste</button>
+              </div>
+              <div class="status-banner" id="activationStatus" hidden></div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnCodeWhatsApp" hidden>Contact WhatsApp Support ↗</button>
+            </div>
+            <div class="pane-spacer"></div>
+            <div class="pane-footer between">
+              <button type="button" class="btn btn-ghost" id="btnBack2">← Back</button>
+              <button type="button" class="btn btn-primary btn-lg" id="btnActivate">Activate &amp; Continue →</button>
+            </div>
+          </section>
 
-            <div class="progress-panel">
-              <progress id="data-progress-bar" class="native-progress" max="100" value="0" aria-labelledby="data-progress-label"></progress>
-              <div class="progress-meta">
-                <span id="data-progress-label">Ready</span>
-                <span id="data-progress-pct">0%</span>
+          <!-- STEP 3: PC Check & Clickable Drive Cards -->
+          <section class="step-pane" id="step-3" aria-labelledby="s3Title" hidden>
+            <div class="pane-head compact">
+              <span class="kicker" id="s3Kicker">STEP 3 OF 5</span>
+              <h1 id="s3Title">PC Check &amp; Install Drive</h1>
+              <p class="lead" id="s3Lead">Pick a drive with enough free space. We organize everything into GTA 6 automatically.</p>
+            </div>
+
+            <div class="checks-strip" id="pcChecksStrip"></div>
+
+            <div class="drive-section">
+              <div class="drive-section-head">
+                <span class="field-label" id="lblChooseDrive">Select Drive</span>
+                <button type="button" class="link-subtle" id="btnBrowseCustom">Browse custom folder…</button>
+              </div>
+              <div class="drive-grid" id="driveGrid"></div>
+            </div>
+
+            <div class="layout-preview" id="layoutPreview">
+              <div class="layout-line">
+                <span class="layout-badge" id="lblLayoutGame">Game Files</span>
+                <code class="ltr-path" id="previewGameDir">G:\GTA 6\Game Files</code>
+              </div>
+              <div class="layout-line">
+                <span class="layout-badge port" id="lblLayoutPort">DukkanGames Port</span>
+                <code class="ltr-path" id="previewPortDir">G:\GTA 6\DukkanGames Port</code>
               </div>
             </div>
 
-            <div class="button-wrap">
-              <button type="button" class="btn btn-primary" id="btn-start-full" data-i18n="btnDownloadFull">Start Download</button>
-              <button type="button" class="btn btn-muted" id="btn-pause-download" disabled data-i18n="btnPause">Pause</button>
+            <div class="status-banner" id="preflightStatus" hidden></div>
+
+            <div class="pane-footer between">
+              <button type="button" class="btn btn-ghost" id="btnBack3">← Back</button>
+              <button type="button" class="btn btn-primary btn-lg" id="btnNext3">Continue to Download →</button>
+            </div>
+          </section>
+
+          <!-- STEP 4: Automatic Download Only -->
+          <section class="step-pane" id="step-4" aria-labelledby="s4Title" hidden>
+            <div class="pane-head">
+              <span class="kicker" id="s4Kicker">STEP 4 OF 5</span>
+              <h1 id="s4Title">Download GTA 6</h1>
+              <p class="lead" id="s4Lead">Automatic high-speed download with safe pause and resume anytime.</p>
             </div>
 
-            <details class="degradation-tools" id="advanced-download-tools">
-              <summary data-i18n="recoveryToolsSummary">Repair, Slow-Internet &amp; Advanced Options</summary>
-              <div class="advanced-inner">
-                <div class="button-wrap">
-                  <button type="button" class="btn btn-muted btn-sm" id="btn-repair-data" data-i18n="btnRepairVerify">Verify / Repair Files</button>
-                  <button type="button" class="btn btn-muted btn-sm" id="btn-start-critical" data-i18n="btnDownloadCritical">Essential Files Only</button>
-                  <button type="button" class="btn btn-muted btn-sm" id="btn-import-offline-browse" data-i18n="btnBrowseOffline">Import Offline Package…</button>
-                  <button type="button" class="btn btn-muted btn-sm" id="btn-export-checklist" data-i18n="btnExportChecklist">Save File Checklist</button>
-                </div>
-                <div class="field-stack manifest-advanced">
-                  <label for="manifest-url-input" class="small-label" data-i18n="manifestUrlLabel">Server File List URL (Advanced)</label>
-                  <div class="input-row">
-                    <input id="manifest-url-input" type="url" dir="ltr">
-                    <button type="button" class="btn btn-muted btn-sm" id="btn-check-manifest" data-i18n="btnVerifyManifest">Check</button>
-                  </div>
-                  <p class="hint" id="manifest-summary" aria-live="polite"></p>
+            <div class="glass-card download-card">
+              <div class="dl-stats-top">
+                <strong class="dl-pct" id="dlPctText">0%</strong>
+                <div class="dl-metrics">
+                  <span class="dl-metric" id="dlBytesText">0.0 / 0.0 GB</span>
+                  <span class="dl-metric accent" id="dlSpeedText">—</span>
+                  <span class="dl-metric" id="dlEtaText"></span>
                 </div>
               </div>
-            </details>
-          </article>
 
-          <!-- Card 2: Permanent Fallback - Existing Folder -->
-          <article class="mode-card">
-            <h2 data-i18n="cardExistingTitle">I Already Have the Files</h2>
-            <p class="card-desc" data-i18n="cardExistingDesc">Already downloaded the game files on this PC or an external drive? Just pick the folder and you're done immediately.</p>
+              <div class="progress-track">
+                <div class="progress-fill" id="dlProgressFill" style="width: 0%"></div>
+              </div>
 
-            <label for="existing-folder-input" class="small-label" data-i18n="existingFolderLabel">Game Folder Location</label>
-            <div class="input-row">
-              <input id="existing-folder-input" type="text" dir="ltr">
-              <button type="button" class="btn btn-muted" id="btn-browse-existing" data-i18n="btnBrowse">Browse…</button>
+              <div class="dl-meta-row">
+                <span class="dl-sub" id="dlCurrentFile">Ready to start downloading into Game Files.</span>
+                <span class="dl-sub ltr-path" id="dlTargetPath"></span>
+              </div>
+
+              <div class="dl-actions">
+                <button type="button" class="btn btn-primary btn-lg" id="btnStartDownload">Download Game</button>
+                <button type="button" class="btn btn-ghost" id="btnPauseDownload" hidden>Pause</button>
+                <button type="button" class="btn btn-warning" id="btnRepairFiles" hidden>Repair Files</button>
+              </div>
             </div>
 
-            <div class="button-wrap push-bottom">
-              <button type="button" class="btn btn-primary" id="btn-use-existing" data-i18n="btnUseExisting">Use This Folder</button>
+            <div class="status-banner" id="downloadStatus" hidden></div>
+            <div class="pane-spacer"></div>
+
+            <div class="pane-footer between">
+              <button type="button" class="btn btn-ghost" id="btnBack4">← Back</button>
+              <button type="button" class="btn btn-primary btn-lg" id="btnNext4" hidden>Continue to Port Setup →</button>
             </div>
-          </article>
-        </div>
+          </section>
 
-        <div class="status-box" id="data-status" role="status" aria-live="polite" hidden>
-          <p id="data-status-text"></p>
-          <div class="button-wrap">
-            <button type="button" class="btn btn-primary" id="btn-data-continue-inline" hidden data-i18n="btnContinue">Continue</button>
-            <button type="button" class="btn btn-primary" id="btn-data-update-setup" hidden data-i18n="btnDownloadLatestSetup">Download Latest DukkanGamesLauncher.exe ↗</button>
-            <button type="button" class="btn btn-whatsapp" id="btn-data-whatsapp" hidden data-i18n="btnContactWhatsApp">Message WhatsApp Support ↗</button>
-          </div>
-        </div>
+          <!-- STEP 5: Auto-Install DukkanGames Port & Launch -->
+          <section class="step-pane" id="step-5" aria-labelledby="s5Title" hidden>
+            <div class="pane-head">
+              <span class="kicker" id="s5Kicker">FINAL STEP</span>
+              <h1 id="s5Title">Install &amp; Launch DukkanGames Port</h1>
+              <p class="lead" id="s5Lead">Installing the game launcher and linking your folders automatically.</p>
+            </div>
 
-        <div class="screen-actions">
-          <button type="button" class="btn btn-muted" data-prev="4" data-i18n="btnBack">Back</button>
-          <button type="button" class="btn btn-primary" id="btn-s5-next" data-next="6" disabled data-i18n="btnContinue">Continue</button>
-        </div>
-      </section>
+            <div class="glass-card port-card">
+              <div class="port-stage-row">
+                <span class="dot-live" id="portStatusDot"></span>
+                <strong id="portStageTitle">Preparing DukkanGames Port…</strong>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="portProgressFill" style="width: 10%"></div>
+              </div>
+              <p class="dl-sub" id="portStageDesc">Checking latest official build…</p>
 
-      <!-- Screen 6: Finish -->
-      <section class="screen-card" data-screen="6" hidden>
-        <div class="eyebrow" data-i18n="s6Eyebrow">Step 6 of 6</div>
-        <h1 tabindex="-1" data-i18n="s6Title">All Done — You're Ready to Play!</h1>
-        <p class="lead" data-i18n="s6Lead">Everything is saved automatically. Next time you want to play, simply double-click the DukkanGames Port icon on your Desktop.</p>
+              <div class="summary-grid" id="portSummaryBox" hidden>
+                <div class="summary-row">
+                  <span id="lblSumGame">Game Files</span>
+                  <code class="ltr-path" id="sumGamePath"></code>
+                </div>
+                <div class="summary-row">
+                  <span id="lblSumPort">DukkanGames Port</span>
+                  <code class="ltr-path" id="sumPortPath"></code>
+                </div>
+              </div>
+            </div>
 
-        <div class="finish-hero-cta">
-          <button type="button" class="btn btn-primary btn-xl" id="btn-launch-port" data-i18n="btnLaunchPort">Launch DukkanGames Port Now</button>
-        </div>
+            <div class="status-banner" id="portStatusBanner" hidden></div>
+            <div class="pane-spacer"></div>
 
-        <dl class="summary-grid">
-          <div>
-            <dt data-i18n="summaryLangLabel">Language</dt>
-            <dd id="finish-lang">—</dd>
-          </div>
-          <div>
-            <dt data-i18n="summaryPortLabel">DukkanGames Port Folder</dt>
-            <dd id="finish-port-dir" dir="ltr">—</dd>
-          </div>
-          <div>
-            <dt data-i18n="summaryGamePathLabel">Game Files Folder</dt>
-            <dd id="finish-game-dir" dir="ltr">—</dd>
-          </div>
-        </dl>
-
-        <div class="button-wrap">
-          <button type="button" class="btn btn-whatsapp" id="btn-finish-whatsapp" data-i18n="btnContactWhatsApp">WhatsApp Support ↗</button>
-          <button type="button" class="btn btn-muted" id="btn-finish-guide" data-i18n="openSmartScreenGuide">Setup &amp; SmartScreen Guide ↗</button>
-        </div>
-
-        <div class="status-box" id="finish-status" role="status" aria-live="polite" hidden>
-          <p id="finish-status-text"></p>
-        </div>
-
-        <div class="screen-actions">
-          <button type="button" class="btn btn-muted" data-prev="5" data-i18n="btnBack">Back</button>
-          <span></span>
-        </div>
-      </section>
-    </main>
-
-    <footer class="wizard-footer">
-      <div class="footer-brand">
-        <span data-i18n="footerBrandCopy">Official Dukkan Games Installer</span>
+            <div class="pane-footer between">
+              <button type="button" class="btn btn-ghost" id="btnRetryPort" hidden>Retry Install</button>
+              <div class="footer-right">
+                <button type="button" class="btn btn-ghost" id="btnCloseSetup" hidden>Close</button>
+                <button type="button" class="btn btn-launch" id="btnLaunchPort" disabled>Close &amp; Open GTA 6 in DukkanGames Port ▶</button>
+              </div>
+            </div>
+          </section>
+        </main>
       </div>
-      <div class="footer-links">
-        <button type="button" class="link-btn footer-link" id="btn-footer-site" dir="ltr" data-i18n="siteLinkLabel">dukkangames.com ↗</button>
-        <button type="button" class="link-btn footer-link" id="btn-footer-guide" data-i18n="footerGuide">Setup Guide ↗</button>
-        <button type="button" class="link-btn footer-link" id="btn-footer-whatsapp" data-i18n="footerWhatsApp">WhatsApp Support ↗</button>
-      </div>
-    </footer>
-  </div>
+    </div>
 
-  <script src="app.js"></script>
-</body>
+    <script type="module" src="app.js"></script>
+  </body>
 </html>

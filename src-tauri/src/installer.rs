@@ -18,11 +18,14 @@ use zip::ZipArchive;
 use crate::activation::atomic_write_bytes;
 
 pub const DEFAULT_PORT_REPO: &str = "Lhbsh12/dukkangames-port";
+pub const DEFAULT_SETUP_REPO: &str = "Lhbsh12/dukkangames-launcher";
 pub const PORT_ASSET_NAME: &str = "dukkangames-port-win64.zip";
+pub const SETUP_ASSET_NAME: &str = "DukkanGamesLauncher.exe";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
 pub const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024; // 1 MB
 pub const MAX_SIGNATURE_BYTES: usize = 64 * 1024; // 64 KB
+pub const MAX_SETUP_EXE_BYTES: u64 = 128 * 1024 * 1024; // 128 MB
 pub const SETUP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SETUP_LATEST_DOWNLOAD_URL: &str =
     "https://github.com/Lhbsh12/dukkangames-launcher/releases/latest/download/DukkanGamesLauncher.exe";
@@ -33,6 +36,7 @@ pub const PORT_RELEASE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/dukkan-po
 pub struct PortConfig {
     pub language: String,
     pub game_path: String,
+    pub audio_muted: bool,
 }
 
 impl Default for PortConfig {
@@ -40,8 +44,21 @@ impl Default for PortConfig {
         Self {
             language: "en".to_owned(),
             game_path: String::new(),
+            audio_muted: false,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupSelfUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub download_url: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub verified_signature: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -96,20 +113,11 @@ pub fn default_port_install_dir() -> PathBuf {
 
 pub fn default_port_config_path() -> PathBuf {
     if let Some(override_path) = env::var_os("DUKKAN_PORT_CONFIG")
-        .or_else(|| env::var_os("DUKKAN_WHISKEY_CONFIG"))
         .filter(|v| !v.is_empty())
     {
         return PathBuf::from(override_path);
     }
     default_port_install_dir().join("config.json")
-}
-
-pub fn legacy_whiskey_config_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    base.join("DukkanGames").join("Whiskey").join("config.json")
 }
 
 pub fn default_game_data_dir() -> PathBuf {
@@ -129,7 +137,7 @@ pub fn normalize_port_language(raw: &str) -> String {
 }
 
 pub fn detect_installed_port(install_dir: &Path) -> Option<PathBuf> {
-    for candidate in ["whiskey-launcher.exe", "larp-launcher.exe", "DukkanPort.exe"] {
+    for candidate in ["DukkanGamesPort.exe", "larp-launcher.exe", "DukkanPort.exe"] {
         let p = install_dir.join(candidate);
         if p.is_file() {
             return Some(p);
@@ -138,42 +146,20 @@ pub fn detect_installed_port(install_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-pub fn load_saved_port_config(primary: &Path, legacy: &Path) -> Option<PortConfig> {
-    let primary_cfg = fs::read(primary)
+pub fn load_saved_port_config_primary(primary: &Path) -> Option<PortConfig> {
+    let mut cfg = fs::read(primary)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<PortConfig>(&bytes).ok());
-    let legacy_cfg = fs::read(legacy)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<PortConfig>(&bytes).ok());
-
-    match (primary_cfg, legacy_cfg) {
-        (Some(mut cfg), Some(leg)) => {
-            cfg.language = normalize_port_language(&cfg.language);
-            if cfg.game_path.trim().is_empty() && !leg.game_path.trim().is_empty() {
-                cfg.game_path = leg.game_path.trim().to_owned();
-            } else {
-                cfg.game_path = cfg.game_path.trim().to_owned();
-            }
-            Some(cfg)
-        }
-        (Some(mut cfg), None) => {
-            cfg.language = normalize_port_language(&cfg.language);
-            cfg.game_path = cfg.game_path.trim().to_owned();
-            Some(cfg)
-        }
-        (None, Some(mut leg)) => {
-            leg.language = normalize_port_language(&leg.language);
-            leg.game_path = leg.game_path.trim().to_owned();
-            Some(leg)
-        }
-        (None, None) => None,
-    }
+        .and_then(|bytes| serde_json::from_slice::<PortConfig>(&bytes).ok())?;
+    cfg.language = normalize_port_language(&cfg.language);
+    cfg.game_path = cfg.game_path.trim().to_owned();
+    Some(cfg)
 }
 
-pub fn save_port_config(
+pub fn save_port_config_full(
     config_path: &Path,
     language: Option<&str>,
     game_path: Option<&str>,
+    audio_muted: Option<bool>,
 ) -> Result<PortConfig> {
     let mut current = match fs::read(config_path) {
         Ok(bytes) => serde_json::from_slice::<PortConfig>(&bytes).unwrap_or_default(),
@@ -187,10 +173,61 @@ pub fn save_port_config(
     if let Some(path) = game_path {
         current.game_path = path.trim().to_owned();
     }
+    if let Some(muted) = audio_muted {
+        current.audio_muted = muted;
+    }
     let mut encoded = serde_json::to_vec_pretty(&current)?;
     encoded.push(b'\n');
     atomic_write_bytes(config_path, &encoded)?;
     Ok(current)
+}
+
+pub fn save_port_config(
+    config_path: &Path,
+    language: Option<&str>,
+    game_path: Option<&str>,
+) -> Result<PortConfig> {
+    save_port_config_full(config_path, language, game_path, None)
+}
+
+pub fn write_port_portable_launcher_config(install_dir: &Path, game_path: Option<&str>) -> Result<()> {
+    let Some(gpath) = game_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let cfg_file = install_dir.join("launcher-config.json");
+    let mut root: serde_json::Value = fs::read(&cfg_file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let Some(obj) = root.as_object_mut() else {
+        return Ok(());
+    };
+    let engine_exe = install_dir.join("DukkanGamesEngine.exe");
+    let data_dir = install_dir.join("data");
+    let cache_dir = install_dir.join("cache");
+    let paths_val = obj
+        .entry("paths")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(paths_obj) = paths_val.as_object_mut() {
+        paths_obj.insert("gameDir".to_owned(), serde_json::Value::String(gpath.to_owned()));
+        if engine_exe.is_file() {
+            paths_obj.insert(
+                "larpExe".to_owned(),
+                serde_json::Value::String(engine_exe.to_string_lossy().into_owned()),
+            );
+        }
+        paths_obj
+            .entry("dataDir")
+            .or_insert_with(|| serde_json::Value::String(data_dir.to_string_lossy().into_owned()));
+        paths_obj
+            .entry("cacheDir")
+            .or_insert_with(|| serde_json::Value::String(cache_dir.to_string_lossy().into_owned()));
+    }
+    obj.entry("simpleMode").or_insert(serde_json::Value::Bool(true));
+    let mut encoded = serde_json::to_vec_pretty(&root)?;
+    encoded.push(b'\n');
+    atomic_write_bytes(&cfg_file, &encoded)?;
+    Ok(())
 }
 
 pub fn parse_ed25519_signature(sig_bytes: &[u8]) -> Result<[u8; 64]> {
@@ -234,6 +271,7 @@ pub fn verify_checksums_header(checksums_text: &str, repo: &str, tag: &str) -> R
         .trim_end_matches('\r');
     let header_ok = first_line
         .strip_prefix("# DukkanGames Port ")
+        .or_else(|| first_line.strip_prefix("# DukkanGames Launcher "))
         .or_else(|| first_line.strip_prefix("# Dukkan Port "))
         .and_then(|rest| rest.rsplit_once(' '))
         .is_some_and(|(hdr_repo, hdr_tag)| hdr_repo.eq_ignore_ascii_case(repo) && hdr_tag == tag);
@@ -509,7 +547,13 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
         }
         extracted.push(out_path);
     }
-    // Best-effort cleanup of any stale .old backup binaries from a prior update
+    // Best-effort cleanup of stale .old backup binaries or legacy binaries from a prior update
+    for legacy_name in ["whiskey.exe", "whiskey-launcher.exe"] {
+        let legacy_path = dest_dir.join(legacy_name);
+        if legacy_path.is_file() {
+            let _ = fs::remove_file(legacy_path);
+        }
+    }
     if let Ok(entries) = fs::read_dir(dest_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -522,7 +566,7 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
 }
 
 fn find_launcher_executable(install_dir: &Path, extracted: &[PathBuf]) -> PathBuf {
-    for candidate in ["whiskey-launcher.exe", "larp-launcher.exe", "DukkanPort.exe"] {
+    for candidate in ["DukkanGamesPort.exe", "larp-launcher.exe", "DukkanPort.exe"] {
         let direct = install_dir.join(candidate);
         if direct.is_file() {
             return direct;
@@ -540,7 +584,7 @@ fn find_launcher_executable(install_dir: &Path, extracted: &[PathBuf]) -> PathBu
     {
         return any_exe.clone();
     }
-    install_dir.join("whiskey-launcher.exe")
+    install_dir.join("DukkanGamesPort.exe")
 }
 
 #[cfg(windows)]
@@ -564,8 +608,8 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
         "$desk = $w.SpecialFolders('Desktop');",
         "$progs = $w.SpecialFolders('Programs');",
         "$paths = @();",
-        "if ($desk) { $paths += (Join-Path $desk 'DukkanGames Port.lnk'); foreach ($legacy in @('Dukkan Port.lnk', 'Dukkan Whiskey.lnk')) { $oldD = Join-Path $desk $legacy; if (Test-Path -LiteralPath $oldD) { Remove-Item -LiteralPath $oldD -Force -ErrorAction SilentlyContinue } } };",
-        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'DukkanGames Port.lnk'); foreach ($legacy in @('Dukkan Port.lnk', 'Dukkan Whiskey.lnk')) { $oldS = Join-Path $dir $legacy; if (Test-Path -LiteralPath $oldS) { Remove-Item -LiteralPath $oldS -Force -ErrorAction SilentlyContinue } } };",
+        "if ($desk) { $paths += (Join-Path $desk 'DukkanGames Port.lnk'); $oldD = Join-Path $desk 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldD) { Remove-Item -LiteralPath $oldD -Force -ErrorAction SilentlyContinue } };",
+        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'DukkanGames Port.lnk'); $oldS = Join-Path $dir 'Dukkan Port.lnk'; if (Test-Path -LiteralPath $oldS) { Remove-Item -LiteralPath $oldS -Force -ErrorAction SilentlyContinue } };",
         "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'DukkanGames Port'; $s.IconLocation = ($env:DKN_TARGET + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
     );
 
@@ -877,6 +921,7 @@ where
 
     let launcher_exe = find_launcher_executable(install_dir, &extracted);
     save_port_config(config_path, Some(language), game_path)?;
+    let _ = write_port_portable_launcher_config(install_dir, game_path);
 
     let shortcuts_created = if create_shortcuts_flag {
         let exe_for_shortcuts = launcher_exe.clone();
@@ -903,6 +948,174 @@ where
         verified_ed25519: true,
         shortcuts_created,
     })
+}
+
+pub fn cleanup_old_setup_binary() {
+    if let Ok(exe) = env::current_exe() {
+        for suffix in [".old", ".new"] {
+            let mut s = exe.as_os_str().to_os_string();
+            s.push(suffix);
+            let p = PathBuf::from(s);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+pub async fn check_setup_update(
+    client: &Client,
+    github_api_base: &str,
+    repo: &str,
+    current_version: &str,
+    public_key: &[u8; 32],
+) -> Result<SetupSelfUpdateInfo> {
+    let clean_repo = repo.trim();
+    let allow_local_http = reqwest::Url::parse(github_api_base)
+        .ok()
+        .is_some_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost")));
+    let url = format!("{}/repos/{}/releases/latest", github_api_base.trim_end_matches('/'), clean_repo);
+
+    let api_res: Result<GitHubReleaseApi> = async {
+        client
+            .get(&url)
+            .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+            .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+            .context("Parsing Setup release JSON")
+    }
+    .await;
+
+    let release = match api_res {
+        Ok(r) => r,
+        Err(api_err) if !allow_local_http && github_api_base.eq_ignore_ascii_case("https://api.github.com") => {
+            let latest_url = format!("https://github.com/{clean_repo}/releases/latest");
+            let resp = client
+                .get(&latest_url)
+                .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .map_err(|_| api_err)?
+                .error_for_status()?;
+            let final_url = resp.url().as_str().to_owned();
+            let tag_name = extract_tag_from_github_redirect(clean_repo, &final_url)
+                .context("Parsing Setup release tag")?;
+            let dl_base = format!("https://github.com/{clean_repo}/releases/download/{tag_name}");
+            GitHubReleaseApi {
+                tag_name,
+                assets: vec![
+                    GitHubAssetApi { name: SETUP_ASSET_NAME.to_owned(), browser_download_url: format!("{dl_base}/{SETUP_ASSET_NAME}"), size: 0 },
+                    GitHubAssetApi { name: CHECKSUMS_NAME.to_owned(), browser_download_url: format!("{dl_base}/{CHECKSUMS_NAME}"), size: 0 },
+                    GitHubAssetApi { name: CHECKSUMS_SIG_NAME.to_owned(), browser_download_url: format!("{dl_base}/{CHECKSUMS_SIG_NAME}"), size: 0 },
+                ],
+            }
+        }
+        Err(api_err) => return Err(api_err),
+    };
+
+    let clean_latest = release.tag_name.trim().trim_start_matches(['v', 'V']);
+    let clean_current = current_version.trim().trim_start_matches(['v', 'V']);
+    let update_available = match (Version::parse(clean_latest), Version::parse(clean_current)) {
+        (Ok(lat), Ok(cur)) => lat > cur,
+        _ => clean_latest != clean_current && !clean_latest.is_empty(),
+    };
+    let release_url = format!("https://github.com/{clean_repo}/releases/tag/{}", release.tag_name);
+    if !update_available {
+        return Ok(SetupSelfUpdateInfo {
+            current_version: clean_current.to_owned(),
+            latest_version: clean_latest.to_owned(),
+            update_available: false,
+            release_url,
+            download_url: None,
+            expected_sha256: None,
+            verified_signature: false,
+        });
+    }
+
+    let exe_asset = release.assets.iter().find(|a| a.name.eq_ignore_ascii_case(SETUP_ASSET_NAME));
+    let sums_asset = release.assets.iter().find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
+    let sig_asset = release.assets.iter().find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_SIG_NAME));
+
+    let (Some(exe_a), Some(sums_a), Some(sig_a)) = (exe_asset, sums_asset, sig_asset) else {
+        return Ok(SetupSelfUpdateInfo {
+            current_version: clean_current.to_owned(),
+            latest_version: clean_latest.to_owned(),
+            update_available: true,
+            release_url,
+            download_url: exe_asset.map(|a| a.browser_download_url.clone()),
+            expected_sha256: None,
+            verified_signature: false,
+        });
+    };
+
+    validate_asset_url(&sums_a.browser_download_url, clean_repo, &release.tag_name, CHECKSUMS_NAME, allow_local_http)?;
+    validate_asset_url(&sig_a.browser_download_url, clean_repo, &release.tag_name, CHECKSUMS_SIG_NAME, allow_local_http)?;
+    validate_asset_url(&exe_a.browser_download_url, clean_repo, &release.tag_name, SETUP_ASSET_NAME, allow_local_http)?;
+
+    let sums_bytes = fetch_bounded_bytes(client, &sums_a.browser_download_url, MAX_CHECKSUMS_BYTES, Duration::from_secs(12), CHECKSUMS_NAME).await?;
+    let sig_bytes = fetch_bounded_bytes(client, &sig_a.browser_download_url, MAX_SIGNATURE_BYTES, Duration::from_secs(12), CHECKSUMS_SIG_NAME).await?;
+    verify_checksums_ed25519(&sums_bytes, &sig_bytes, public_key)?;
+    let sums_text = std::str::from_utf8(&sums_bytes)?;
+    verify_checksums_header(sums_text, clean_repo, &release.tag_name)?;
+    let expected_sha256 = extract_checksum_for_asset(sums_text, SETUP_ASSET_NAME)?;
+
+    Ok(SetupSelfUpdateInfo {
+        current_version: clean_current.to_owned(),
+        latest_version: clean_latest.to_owned(),
+        update_available: true,
+        release_url,
+        download_url: Some(exe_a.browser_download_url.clone()),
+        expected_sha256: Some(expected_sha256),
+        verified_signature: true,
+    })
+}
+
+pub async fn install_setup_update(client: &Client, info: &SetupSelfUpdateInfo) -> Result<PathBuf> {
+    ensure!(info.verified_signature, "Setup update requires a verified Ed25519 signature");
+    let dl_url = info.download_url.as_deref().context("Missing verified Setup download URL")?;
+    let expected_sha = info.expected_sha256.as_deref().context("Missing verified Setup SHA-256")?;
+    let current_exe = env::current_exe().context("Locating current DukkanGamesLauncher.exe")?;
+    let parent = current_exe.parent().context("Setup exe has no parent folder")?;
+    let mut staged_os = current_exe.as_os_str().to_os_string();
+    staged_os.push(".new");
+    let staged_path = PathBuf::from(staged_os);
+    let mut part_os = current_exe.as_os_str().to_os_string();
+    part_os.push(".dl.part");
+    let part_path = PathBuf::from(part_os);
+
+    download_resumable_file(client, dl_url, &part_path, None, "downloading_setup", |_| {}).await?;
+    let actual_sha = sha256_file_hex(&part_path)?;
+    if actual_sha != expected_sha {
+        let _ = fs::remove_file(&part_path);
+        bail!("Downloaded DukkanGamesLauncher.exe SHA-256 mismatch (expected {expected_sha}, got {actual_sha})");
+    }
+    let meta_len = fs::metadata(&part_path)?.len();
+    ensure!(meta_len > 0 && meta_len <= MAX_SETUP_EXE_BYTES, "Setup executable size out of bounds");
+    if staged_path.exists() {
+        let _ = fs::remove_file(&staged_path);
+    }
+    fs::rename(&part_path, &staged_path)?;
+
+    let mut backup_os = current_exe.as_os_str().to_os_string();
+    backup_os.push(".old");
+    let backup_path = PathBuf::from(backup_os);
+    if backup_path.exists() {
+        let _ = fs::remove_file(&backup_path);
+    }
+    fs::rename(&current_exe, &backup_path)
+        .with_context(|| format!("Staging running executable in {}", parent.display()))?;
+    if let Err(err) = fs::rename(&staged_path, &current_exe) {
+        let _ = fs::rename(&backup_path, &current_exe);
+        let _ = fs::remove_file(&staged_path);
+        return Err(err).context("Installing updated DukkanGamesLauncher.exe");
+    }
+    Ok(current_exe)
 }
 
 #[cfg(test)]
@@ -1025,21 +1238,26 @@ mod tests {
     }
 
     #[test]
-    fn load_saved_port_config_inherits_legacy_game_path() {
+    fn load_saved_port_config_preserves_audio_muted() {
         let dir = tempfile::tempdir().unwrap();
         let primary = dir.path().join("Port").join("config.json");
-        let legacy = dir.path().join("Whiskey").join("config.json");
 
-        save_port_config(&legacy, Some("ar"), Some(r"D:\Games\Legacy")).unwrap();
-        let from_legacy = load_saved_port_config(&primary, &legacy).unwrap();
-        assert_eq!(from_legacy.language, "ar");
-        assert_eq!(from_legacy.game_path, r"D:\Games\Legacy");
+        save_port_config_full(&primary, Some("ar"), Some(r"G:\GTA 6\Game Files"), Some(true)).unwrap();
+        let loaded = load_saved_port_config_primary(&primary).unwrap();
+        assert_eq!(loaded.language, "ar");
+        assert_eq!(loaded.game_path, r"G:\GTA 6\Game Files");
+        assert!(loaded.audio_muted);
 
-        // Primary exists with empty gamePath -> still inherits legacy gamePath
-        save_port_config(&primary, Some("en"), Some("")).unwrap();
-        let merged = load_saved_port_config(&primary, &legacy).unwrap();
+        // Saving language later preserves existing gamePath and audioMuted
+        save_port_config(&primary, Some("en"), None).unwrap();
+        let merged = load_saved_port_config_primary(&primary).unwrap();
         assert_eq!(merged.language, "en");
-        assert_eq!(merged.game_path, r"D:\Games\Legacy");
+        assert_eq!(merged.game_path, r"G:\GTA 6\Game Files");
+        assert!(merged.audio_muted);
+
+        // Launcher header signature check succeeds cleanly
+        let sums = "# DukkanGames Launcher Lhbsh12/dukkangames-launcher v2.1.0\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  DukkanGamesLauncher.exe\n";
+        verify_checksums_header(sums, "Lhbsh12/dukkangames-launcher", "v2.1.0").unwrap();
     }
 
     #[tokio::test]

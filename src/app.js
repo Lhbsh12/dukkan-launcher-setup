@@ -1,1332 +1,807 @@
-(() => {
-  const { core, event, dialog } = window.__TAURI__;
-  const invoke = core.invoke;
-  const listen = event.listen;
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const { open } = window.__TAURI__.dialog;
+const { getCurrentWindow } = window.__TAURI__.window;
 
-  const SITE_URL = 'https://dukkangames.com';
-  const GUIDE_URL = 'https://dukkangames.com/launcher-guide';
-  const WHATSAPP_BASE = 'https://wa.me/962776473265';
-  const SETUP_LATEST_DOWNLOAD_URL =
-    'https://github.com/Lhbsh12/dukkangames-launcher/releases/latest/download/DukkanGamesLauncher.exe';
+const $ = (id) => document.getElementById(id);
 
-  const state = {
-    step: 1,
-    lang: 'en',
-    setupVersion: '2.0.0',
-    locales: {},
-    activated: false,
-    cachedCodePrefix: null,
-    preflightOk: false,
-    lastPreflightReport: null,
-    portInstalled: false,
-    portCheckSeq: 0,
-    dataReady: false,
-    downloadPaused: false,
-    lastDownloadMode: 'full',
-    lastDownloadPct: 0,
-    busy: false,
-    preflightBusy: false,
-    preflightSeq: 0,
-    dialogOpen: false,
-    portStageKey: 'readyLabel',
-    portStageRaw: null,
-    dataStageKey: 'readyLabel',
-    dataStageVars: {},
-    statuses: {},
-    manifestInfo: null,
-    manifestErrorKey: null,
-    portRepo: 'Lhbsh12/dukkangames-port',
-    portDir: '',
-    gameDataDir: '',
-    offlineBundle: null
-  };
+const state = {
+  lang: 'en',
+  step: 1,
+  audioMuted: false,
+  wizard: null,
+  manifest: null,
+  drives: [],
+  selectedGameDir: '',
+  selectedPortDir: '',
+  preflightOk: false,
+  downloading: false,
+  downloadPaused: false,
+  downloadDone: false,
+  portInstalled: false,
+  portInstalling: false,
+  setupUpdate: null,
+  dict: {},
+};
 
-  async function loadLocales() {
-    const [enRes, arRes] = await Promise.all([fetch('locales/en.json'), fetch('locales/ar.json')]);
-    state.locales.en = await enRes.json();
-    state.locales.ar = await arRes.json();
+const dictionaries = {};
+
+async function loadLocales() {
+  const [enRes, arRes] = await Promise.all([
+    fetch('locales/en.json').then((r) => r.json()),
+    fetch('locales/ar.json').then((r) => r.json()),
+  ]);
+  dictionaries.en = enRes;
+  dictionaries.ar = arRes;
+}
+
+function t(key, vars = {}) {
+  let str = (state.dict && state.dict[key]) || key;
+  for (const [k, v] of Object.entries(vars)) {
+    str = str.replaceAll(`{${k}}`, String(v));
   }
+  return str;
+}
 
-  function t(key, vars = {}) {
-    const dict = state.locales[state.lang] || state.locales.en || {};
-    let str = dict[key] || state.locales.en?.[key] || key;
-    for (const [k, v] of Object.entries(vars)) {
-      str = str.replaceAll(`{${k}}`, String(v));
+/* ============================================================================
+ * Two-Track Soundtrack Controller
+ * 1) Opening Setup Track (`theme-setup.mp3`): plays ONCE on launch at soft vol
+ * 2) When Step 4 download starts -> fades Track 1 cleanly -> crossfades into
+ *    looped soft `theme-download-loop.ogg` -> stops cleanly on finish/launch
+ * ============================================================================ */
+const VOL_SETUP = 0.24;
+const VOL_CHASE = 0.18;
+
+const audioCtrl = {
+  intro: null,
+  chase: null,
+  introPlayed: false,
+  phase: 'idle', // 'idle' | 'intro' | 'download' | 'stopped'
+  fadeTimers: new Set(),
+
+  ensureIntro() {
+    if (!this.intro) {
+      this.intro = new Audio('assets/theme-setup.mp3');
+      this.intro.preload = 'auto';
+      this.intro.loop = false;
+      this.intro.volume = 0;
     }
-    return str;
-  }
+    return this.intro;
+  },
 
-  function setProgress(id, value) {
-    const bar = document.getElementById(id);
-    if (!bar) return;
-    if (value === null || value === undefined) {
-      bar.removeAttribute('value');
-    } else {
-      const clamped = Math.max(0, Math.min(100, Number(value) || 0));
-      bar.value = clamped;
-      if (id === 'data-progress-bar') {
-        state.lastDownloadPct = Math.round(clamped);
-      }
+  ensureChase() {
+    if (!this.chase) {
+      this.chase = new Audio('assets/theme-download-loop.ogg');
+      this.chase.preload = 'auto';
+      this.chase.loop = true;
+      this.chase.volume = 0;
     }
-  }
+    return this.chase;
+  },
 
-  function renderCachedBanner() {
-    if (!state.cachedCodePrefix) return;
-    document.getElementById('cached-activation-banner').hidden = false;
-    document.getElementById('cached-activation-title').textContent = t('cachedTitle');
-    document.getElementById('cached-activation-detail').textContent = t('cachedDetail', {
-      prefix: state.cachedCodePrefix
-    });
-  }
+  clearFades() {
+    for (const id of this.fadeTimers) clearInterval(id);
+    this.fadeTimers.clear();
+  },
 
-  function renderOfflineBanner() {
-    if (!state.offlineBundle?.found) return;
-    document.getElementById('offline-bundle-banner').hidden = false;
-    document.getElementById('offline-bundle-meta').textContent = t('offlineBundleMeta', {
-      version: state.offlineBundle.dataVersion || '—',
-      count: state.offlineBundle.fileCount || 0
-    });
-  }
-
-  function renderPortInstalledUi() {
-    const banner = document.getElementById('port-already-banner');
-    const installBtn = document.getElementById('btn-install-port');
-    const nextBtn = document.getElementById('btn-s4-next');
-    if (banner) banner.hidden = !state.portInstalled;
-    if (installBtn) {
-      installBtn.textContent = state.portInstalled ? t('btnReinstallPort') : t('btnInstallPort');
-    }
-    if (nextBtn) nextBtn.disabled = state.busy || !state.portInstalled;
-  }
-
-  function setPortProgressStage(stageKey, rawFallback = null) {
-    state.portStageKey = stageKey;
-    state.portStageRaw = rawFallback;
-    const el = document.getElementById('port-progress-stage');
-    if (el) el.textContent = stageKey ? t(stageKey) : String(rawFallback || '');
-  }
-
-  function setDataProgressLabel(stageKey, vars = {}) {
-    state.dataStageKey = stageKey;
-    state.dataStageVars = vars;
-    const el = document.getElementById('data-progress-label');
-    if (el) el.textContent = t(stageKey, vars);
-  }
-
-  function renderProgressLabels() {
-    setPortProgressStage(state.portStageKey, state.portStageRaw);
-    setDataProgressLabel(state.dataStageKey, state.dataStageVars);
-  }
-
-  function renderPreflightItems(rep) {
-    const list = document.getElementById('preflight-list');
-    if (!list || !rep) return;
-    list.replaceChildren();
-    for (const check of rep.checks) {
-      const row = document.createElement('div');
-      row.className = 'check-item';
-      const info = document.createElement('div');
-      const title = document.createElement('strong');
-      title.textContent = state.lang === 'ar' ? check.titleAr : check.titleEn;
-      const detail = document.createElement('p');
-      detail.textContent = state.lang === 'ar' ? check.detailAr : check.detailEn;
-      info.append(title, detail);
-      if (check.actionKind === 'install_vcpp') {
-        const actions = document.createElement('div');
-        actions.className = 'button-wrap check-item-actions';
-
-        const installBtn = document.createElement('button');
-        installBtn.type = 'button';
-        installBtn.id = 'btn-install-vcpp';
-        installBtn.className = 'btn btn-primary btn-sm';
-        installBtn.textContent = t('btnInstallVcpp');
-        installBtn.disabled = state.busy || state.preflightBusy;
-        installBtn.addEventListener('click', installVcppRuntime);
-        actions.append(installBtn);
-
-        if (check.actionUrl) {
-          const fallbackLink = document.createElement('button');
-          fallbackLink.type = 'button';
-          fallbackLink.className = 'link-btn';
-          fallbackLink.textContent =
-            (state.lang === 'ar' ? check.actionLabelAr : check.actionLabelEn) || t('btnOpenVcppBrowser');
-          fallbackLink.addEventListener('click', () => openExternalUrl(check.actionUrl));
-          actions.append(fallbackLink);
+  fadeElement(el, targetVol, ms, pauseOnZero = false, onDone = null) {
+    if (!el) return;
+    const startVol = el.volume;
+    const steps = 12;
+    let step = 0;
+    const timer = setInterval(() => {
+      step++;
+      const frac = Math.min(1, step / steps);
+      el.volume = Math.max(0, Math.min(1, startVol + (targetVol - startVol) * frac));
+      if (frac >= 1) {
+        clearInterval(timer);
+        this.fadeTimers.delete(timer);
+        if (pauseOnZero && targetVol === 0) {
+          el.pause();
         }
-        info.append(actions);
-      } else if (check.actionUrl) {
-        const act = document.createElement('button');
-        act.type = 'button';
-        act.className = 'link-btn';
-        const friendlyLabel =
-          state.lang === 'ar'
-            ? check.actionLabelAr || check.actionUrl
-            : check.actionLabelEn || check.actionUrl;
-        act.textContent = friendlyLabel;
-        act.addEventListener('click', () => openExternalUrl(check.actionUrl));
-        info.append(act);
+        if (onDone) onDone();
       }
-      const badge = document.createElement('span');
-      badge.className = `badge badge-${check.level}`;
-      badge.textContent =
-        check.level === 'green' ? t('badgeOk') : check.level === 'yellow' ? t('badgeWarn') : t('badgeFail');
-      row.append(info, badge);
-      list.append(row);
-    }
-  }
+    }, Math.max(25, Math.round(ms / steps)));
+    this.fadeTimers.add(timer);
+  },
 
-  function renderManifestSummary() {
-    const out = document.getElementById('manifest-summary');
-    if (!out) return;
-    if (state.manifestInfo) {
-      const info = state.manifestInfo;
-      const gb = (info.totalBytes / 1024 ** 3).toFixed(2);
-      out.textContent = t('manifestSummary', {
-        version: info.dataVersion,
-        files: info.fileCount,
-        critical: info.criticalCount,
-        gb
+  startOpeningTrack() {
+    if (state.audioMuted || this.introPlayed || this.phase !== 'idle') return;
+    const el = this.ensureIntro();
+    this.phase = 'intro';
+    el.volume = 0;
+    el.play()
+      .then(() => {
+        this.introPlayed = true;
+        this.fadeElement(el, VOL_SETUP, 1200, false);
+      })
+      .catch(() => {
+        this.phase = 'idle';
+        const resume = () => {
+          window.removeEventListener('pointerdown', resume, true);
+          window.removeEventListener('keydown', resume, true);
+          if (!state.audioMuted && !this.introPlayed && this.phase === 'idle') {
+            this.startOpeningTrack();
+          }
+        };
+        window.addEventListener('pointerdown', resume, true);
+        window.addEventListener('keydown', resume, true);
       });
-    } else if (state.manifestErrorKey) {
-      out.textContent = t(state.manifestErrorKey);
-    }
-  }
+  },
 
-  function applyLanguage(lang) {
-    state.lang = lang === 'ar' ? 'ar' : 'en';
-    document.documentElement.lang = state.lang;
-    document.documentElement.dir = state.lang === 'ar' ? 'rtl' : 'ltr';
-    document.title = t('appTitle');
-    document.querySelectorAll('[data-i18n]').forEach((el) => {
-      el.textContent = t(el.dataset.i18n);
-    });
-    document.querySelectorAll('.lang-btn').forEach((btn) => {
-      const active = btn.dataset.lang === state.lang;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-pressed', String(active));
-    });
-    const welcomeAr = document.getElementById('welcome-lang-ar');
-    const welcomeEn = document.getElementById('welcome-lang-en');
-    welcomeAr?.classList.toggle('is-selected', state.lang === 'ar');
-    welcomeEn?.classList.toggle('is-selected', state.lang === 'en');
-    welcomeAr?.setAttribute('aria-pressed', String(state.lang === 'ar'));
-    welcomeEn?.setAttribute('aria-pressed', String(state.lang === 'en'));
-
-    document.getElementById('step-pills')?.setAttribute('aria-label', t('stepsAriaLabel'));
-    document.getElementById('lang-switch-group')?.setAttribute('aria-label', t('langSwitchAriaLabel'));
-
-    // Re-translate dynamic sections cleanly without breaking active busy locks or progress labels
-    renderStepPills();
-    renderCachedBanner();
-    renderOfflineBanner();
-    renderPortInstalledUi();
-    renderProgressLabels();
-    renderManifestSummary();
-    reRenderStatuses();
-    if (state.lastPreflightReport) renderPreflightItems(state.lastPreflightReport);
-    if (state.downloadPaused) {
-      const btnFull = document.getElementById('btn-start-full');
-      if (btnFull) btnFull.textContent = t('btnResumeDownload');
-    }
-    const codeInp = document.getElementById('activation-code-input');
-    if (codeInp) updateCodeInputHint(codeInp.value);
-    updateFinishSummary();
-  }
-
-  function renderStepPills() {
-    const container = document.getElementById('step-pills');
-    if (!container) return;
-    container.replaceChildren();
-    for (let i = 1; i <= 6; i++) {
-      const li = document.createElement('li');
-      const isActive = i === state.step;
-      const isDone = i < state.step;
-      li.className = 'step-pill' + (isActive ? ' is-active' : isDone ? ' is-done' : '');
-      if (isActive) li.setAttribute('aria-current', 'step');
-      const num = document.createElement('span');
-      num.setAttribute('aria-hidden', 'true');
-      num.textContent = String(i);
-      const sr = document.createElement('span');
-      sr.className = 'sr-only';
-      const stateLabel = isActive ? t('stepCurrentSr') : isDone ? t('stepDoneSr') : t('stepPendingSr');
-      sr.textContent = t('stepItemSr', { step: i, state: stateLabel });
-      li.append(num, sr);
-      container.append(li);
-    }
-  }
-
-  const BUSY_LOCKED_CONTROLS = [
-    '#activation-code-input',
-    '#btn-paste-code',
-    '#btn-activate',
-    '#btn-use-cached',
-    '#btn-activation-continue-inline',
-    '#btn-install-vcpp',
-    '#btn-browse-data-s3',
-    '#btn-recheck',
-    '#btn-install-port',
-    '#btn-browse-port',
-    '#port-install-dir',
-    '#chk-shortcuts',
-    '#btn-start-full',
-    '#btn-start-critical',
-    '#btn-repair-data',
-    '#btn-import-offline-detected',
-    '#btn-import-offline-browse',
-    '#btn-use-existing',
-    '#btn-browse-existing',
-    '#btn-check-manifest',
-    '#btn-export-checklist',
-    '#btn-data-continue-inline',
-    '#existing-folder-input',
-    '#manifest-url-input'
-  ].join(', ');
-
-  function setBusy(isBusy, { cancellable = false } = {}) {
-    state.busy = Boolean(isBusy);
-    document.querySelectorAll('[data-prev], [data-next]').forEach((btn) => {
-      if (state.busy) {
-        btn.dataset.wasDisabled = btn.disabled ? '1' : '0';
-        btn.disabled = true;
-      } else {
-        const restoreDisabled = btn.dataset.wasDisabled === '1';
-        delete btn.dataset.wasDisabled;
-        if (btn.id === 'btn-s2-next') btn.disabled = !state.activated;
-        else if (btn.id === 'btn-s3-next') btn.disabled = state.preflightBusy || !state.preflightOk;
-        else if (btn.id === 'btn-s4-next') btn.disabled = !state.portInstalled;
-        else if (btn.id === 'btn-s5-next') btn.disabled = !state.dataReady;
-        else if (state.preflightBusy && btn.closest('[data-screen="3"]')) btn.disabled = true;
-        else btn.disabled = restoreDisabled;
-      }
-    });
-    document.querySelectorAll(BUSY_LOCKED_CONTROLS).forEach((el) => {
-      el.disabled = state.busy;
-    });
-    if (!state.busy && state.preflightBusy) {
-      const b3 = document.getElementById('btn-browse-data-s3');
-      const r3 = document.getElementById('btn-recheck');
-      if (b3) b3.disabled = true;
-      if (r3) r3.disabled = true;
-    }
-    const btnPause = document.getElementById('btn-pause-download');
-    if (btnPause) {
-      btnPause.disabled = !(state.busy && cancellable);
-    }
-  }
-
-  function startDataProgress(labelKey) {
-    setProgress('data-progress-bar', null);
-    setDataProgressLabel(labelKey);
-    const pctEl = document.getElementById('data-progress-pct');
-    if (pctEl) pctEl.textContent = '…';
-  }
-
-  function finalizeDataProgress(outcome) {
-    const pctEl = document.getElementById('data-progress-pct');
-    if (outcome === true || outcome === 'completed') {
-      setProgress('data-progress-bar', 100);
-      if (pctEl) pctEl.textContent = '100%';
-      setDataProgressLabel('downloadDone');
-    } else if (outcome === 'paused') {
-      const pct = Math.max(0, Math.min(99, state.lastDownloadPct || 0));
-      setProgress('data-progress-bar', pct);
-      if (pctEl) pctEl.textContent = `${pct}%`;
-      setDataProgressLabel(pct > 0 ? 'pausedWithPct' : 'pausedLabel', { pct });
-    } else {
-      state.lastDownloadPct = 0;
-      setProgress('data-progress-bar', 0);
-      if (pctEl) pctEl.textContent = '0%';
-      setDataProgressLabel('readyLabel');
-    }
-  }
-
-  async function refreshPortInstalled(dirOverride = null) {
-    const seq = ++state.portCheckSeq;
-    const dir = (dirOverride !== null ? dirOverride : state.portDir || '').trim();
-    if (!dir) {
-      state.portInstalled = false;
-      renderPortInstalledUi();
-      return false;
-    }
-    try {
-      const installed = await invoke('check_port_installed', { installDir: dir });
-      if (seq !== state.portCheckSeq) return state.portInstalled;
-      state.portInstalled = Boolean(installed);
-      renderPortInstalledUi();
-      return state.portInstalled;
-    } catch {
-      if (seq !== state.portCheckSeq) return state.portInstalled;
-      state.portInstalled = false;
-      renderPortInstalledUi();
-      return false;
-    }
-  }
-
-  async function goToStep(step) {
-    if (state.busy || state.preflightBusy) return;
-    state.step = step;
-    let activeSec = null;
-    document.querySelectorAll('.screen-card').forEach((sec) => {
-      const active = Number(sec.dataset.screen) === step;
-      sec.hidden = !active;
-      if (active) activeSec = sec;
-    });
-    renderStepPills();
-    window.scrollTo(0, 0);
-    if (step === 2 && !state.activated) {
-      document.getElementById('activation-code-input')?.focus();
-    } else {
-      activeSec?.querySelector('h1')?.focus({ preventScroll: true });
-    }
-    if (step === 3) {
-      runPreflight();
-    }
-    if (step === 4) {
-      await refreshPortInstalled();
-    }
-    if (step === 6) {
-      updateFinishSummary();
-      // Auto-persist language + gamePath immediately so closing setup never loses config!
-      try {
-        await invoke('finalize_port_config', {
-          language: state.lang,
-          gamePath: state.gameDataDir || '',
-          launchNow: false,
-          portDir: state.portDir || null
-        });
-      } catch {
-        // Launch button still reports any config error clearly
-      }
-    }
-  }
-
-  const STATUS_TEXT_ID = {
-    'welcome-status': 'welcome-status-text',
-    'activation-status': 'activation-status-text',
-    'preflight-status': 'preflight-status-text',
-    'port-status': 'port-status-text',
-    'data-status': 'data-status-text',
-    'finish-status': 'finish-status-text'
-  };
-
-  function activeStatusPair() {
-    switch (state.step) {
-      case 1:
-        return ['welcome-status', 'welcome-status-text'];
-      case 2:
-        return ['activation-status', 'activation-status-text'];
-      case 3:
-        return ['preflight-status', 'preflight-status-text'];
-      case 4:
-        return ['port-status', 'port-status-text'];
-      case 5:
-        return ['data-status', 'data-status-text'];
-      case 6:
-        return ['finish-status', 'finish-status-text'];
-      default:
-        return ['welcome-status', 'welcome-status-text'];
-    }
-  }
-
-  function applyStatusToDom(boxId, textId, msg, kind = 'info') {
-    const box = document.getElementById(boxId);
-    const p = document.getElementById(textId);
-    if (!box || !p) return;
-    box.hidden = false;
-    box.className = 'status-box' + (kind === 'error' ? ' is-error' : kind === 'ok' ? ' is-ok' : '');
-    box.setAttribute('role', kind === 'error' ? 'alert' : 'status');
-    box.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
-    p.textContent = msg;
-  }
-
-  function setStatus(boxId, textId, msg, kind = 'info') {
-    state.statuses[boxId] = { mode: 'raw', textId, msg, kind };
-    applyStatusToDom(boxId, textId, msg, kind);
-  }
-
-  function setStatusKey(boxId, textId, key, vars = {}, kind = 'info') {
-    state.statuses[boxId] = { mode: 'key', textId, key, vars, kind };
-    applyStatusToDom(boxId, textId, t(key, vars), kind);
-  }
-
-  function setStatusLocalized(boxId, textId, msgEn, msgAr, kind = 'info') {
-    state.statuses[boxId] = { mode: 'localized', textId, msgEn, msgAr, kind };
-    applyStatusToDom(boxId, textId, state.lang === 'ar' ? msgAr : msgEn, kind);
-  }
-
-  function clearStatus(boxId) {
-    delete state.statuses[boxId];
-    const box = document.getElementById(boxId);
-    if (box) box.hidden = true;
-  }
-
-  function reRenderStatuses() {
-    for (const [boxId, entry] of Object.entries(state.statuses)) {
-      const box = document.getElementById(boxId);
-      if (!box || box.hidden) continue;
-      const textId = entry.textId || STATUS_TEXT_ID[boxId];
-      if (!textId) continue;
-      if (entry.mode === 'key') {
-        applyStatusToDom(boxId, textId, t(entry.key, entry.vars), entry.kind);
-      } else if (entry.mode === 'localized') {
-        applyStatusToDom(boxId, textId, state.lang === 'ar' ? entry.msgAr : entry.msgEn, entry.kind);
-      } else {
-        applyStatusToDom(boxId, textId, entry.msg, entry.kind);
-      }
-    }
-  }
-
-  function friendlyErrorKey(err, fallbackKey = 'errFriendlyGeneric') {
-    const raw = String(err || '');
-    console.error('[dukkangames-launcher error]', raw);
-    if (/path cannot be empty/i.test(raw)) return 'errEmptyPath';
-    if (/launcher was not found|لم يتم العثور على مشغّل دكّان (?:الألعاب )?بورت/i.test(raw)) return 'portStatusMissing';
-    if (/update required|min_client_version/i.test(raw)) return 'errFriendlyUpdate';
-    if (/signature|ed25519|tamper|roots_hash/i.test(raw)) return 'errFriendlyManifestSig';
-    if (/currently open|being used by another process|access is denied|os error 32|os error 5/i.test(raw)) {
-      return 'errFriendlyFileLocked';
-    }
-    if (/not enough space|insufficient disk|os error 112|storage full/i.test(raw)) return 'errFriendlyDiskFull';
-    if (
-      /timed out|timeout|dns|connect|network|error sending request|hyper|http error|status 403|status 404|status 502|status 503|rate limit/i.test(
-        raw
-      )
-    ) {
-      return 'errFriendlyNetwork';
-    }
-    return fallbackKey;
-  }
-
-  async function openExternalUrl(url) {
-    try {
-      await invoke('open_external_url', { url });
-    } catch (err) {
-      console.warn('[open_external_url]', err);
-      const [boxId, textId] = activeStatusPair();
-      setStatusKey(boxId, textId, 'errOpenLink', {}, 'error');
-    }
-  }
-
-  function normalizeArabicDigits(str) {
-    return String(str || '')
-      .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-      .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
-      .replace(/[\u2010-\u2015\u2212]/g, '-')
-      .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '');
-  }
-
-  const STRICT_CODE_RE = /DKN[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4})[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4})[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4})/;
-  const LOOSE_CODE_RE = /DKN[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})/;
-
-  function isPlaceholderMatch(match) {
-    return match && match[1] === 'XXXX' && match[2] === 'XXXX' && match[3] === 'XXXX';
-  }
-
-  function findFirstRealDknMatch(cleaned, baseRe) {
-    const globalRe = new RegExp(baseRe.source, 'g');
-    for (const match of cleaned.matchAll(globalRe)) {
-      if (!isPlaceholderMatch(match)) return match;
-    }
-    return null;
-  }
-
-  function extractPastedCode(raw) {
-    const cleaned = normalizeArabicDigits(raw).toUpperCase();
-    const strict = findFirstRealDknMatch(cleaned, STRICT_CODE_RE);
-    if (strict) return `DKN-${strict[1]}-${strict[2]}-${strict[3]}`;
-    const loose = findFirstRealDknMatch(cleaned, LOOSE_CODE_RE);
-    if (loose) return `DKN-${loose[1]}-${loose[2]}-${loose[3]}`;
-    if (/https?:\/\//i.test(cleaned)) return null;
-    const trimmed = cleaned.trim();
-    if (trimmed.length <= 24 && /^[A-Z0-9\s-]+$/.test(trimmed)) {
-      const alnum = trimmed.replace(/[^A-Z0-9]/g, '');
-      if (alnum.length === 12 && alnum !== 'XXXXXXXXXXXX') {
-        return `DKN-${alnum.slice(0, 4)}-${alnum.slice(4, 8)}-${alnum.slice(8, 12)}`;
-      }
-      if (alnum.length === 15 && alnum.startsWith('DKN') && alnum.slice(3) !== 'XXXXXXXXXXXX') {
-        return `DKN-${alnum.slice(3, 7)}-${alnum.slice(7, 11)}-${alnum.slice(11, 15)}`;
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Smart masked formatter that:
-   * - Never traps backspace on D / DK / DKN
-   * - Extracts DKN-XXXX-XXXX-XXXX cleanly if pasted inside a full WhatsApp message
-   * - Converts Arabic-Indic numerals and Unicode dashes automatically
-   */
-  function formatCodeInput(raw, { isPaste = false } = {}) {
-    const cleaned = normalizeArabicDigits(raw).toUpperCase();
-    if (isPaste || cleaned.length > 22) {
-      const match = findFirstRealDknMatch(cleaned, STRICT_CODE_RE) || findFirstRealDknMatch(cleaned, LOOSE_CODE_RE);
-      if (match) {
-        return `DKN-${match[1]}-${match[2]}-${match[3]}`;
-      }
-    }
-
-    const alnum = cleaned.replace(/[^A-Z0-9]/g, '');
-    if (!alnum) return '';
-
-    // Allow partial typing/backspacing of "D", "DK", "DKN" freely without prepending extra DKN!
-    if (alnum === 'D' || alnum === 'DK' || alnum === 'DKN') {
-      return alnum;
-    }
-
-    let full = alnum;
-    if (!full.startsWith('DKN')) {
-      // Only auto-prefix DKN if the user pasted/typed a 12-char body or non-D start
-      if (full.length >= 4 && !'DKN'.startsWith(full)) {
-        full = 'DKN' + full;
-      } else {
-        return full.slice(0, 15);
-      }
-    }
-
-    const body = full.slice(3, 15);
-    const parts = ['DKN'];
-    for (let i = 0; i < body.length; i += 4) {
-      parts.push(body.slice(i, i + 4));
-    }
-    return parts.join('-');
-  }
-
-  function updateCodeInputHint(formatted) {
-    const hint = document.getElementById('activation-code-hint');
-    const inp = document.getElementById('activation-code-input');
-    if (!hint || !inp) return;
-    const body = formatted.replace(/^DKN-?/i, '').replace(/-/g, '');
-    const hasAmbiguous = /[0O1IL]/.test(body);
-    hint.textContent = hasAmbiguous ? t('codeAmbiguousWarn') : t('codeHint');
-    hint.classList.toggle('is-warn', hasAmbiguous);
-    inp.setAttribute('aria-invalid', hasAmbiguous ? 'true' : 'false');
-  }
-
-  function updateFinishSummary() {
-    const fl = document.getElementById('finish-lang');
-    const fp = document.getElementById('finish-port-dir');
-    const fg = document.getElementById('finish-game-dir');
-    if (fl) fl.textContent = t('langName');
-    if (fp) fp.textContent = state.portDir || '—';
-    if (fg) fg.textContent = state.gameDataDir || '—';
-  }
-
-  function syncGameDirInputs(dir) {
-    state.gameDataDir = dir;
-    const preInput = document.getElementById('preflight-data-dir');
-    const preDisp = document.getElementById('preflight-dir-display');
-    const existInput = document.getElementById('existing-folder-input');
-    if (preInput) preInput.value = dir;
-    if (preDisp) preDisp.textContent = dir;
-    if (existInput) existInput.value = dir;
-  }
-
-  async function installVcppRuntime() {
-    if (state.busy || state.preflightBusy) return;
-    setBusy(true);
-    setStatusKey('preflight-status', 'preflight-status-text', 'vcppInstalling', {}, 'info');
-    try {
-      const res = await invoke('install_vcpp_runtime');
-      const kind = res.ok ? 'ok' : res.cancelled ? 'info' : 'error';
-      setStatusLocalized('preflight-status', 'preflight-status-text', res.messageEn, res.messageAr, kind);
-      setBusy(false);
-      if (res.ok) {
-        await runPreflight({ preserveStatus: true });
-      }
-    } catch (err) {
-      setStatusKey('preflight-status', 'preflight-status-text', friendlyErrorKey(err), {}, 'error');
-      setBusy(false);
-    }
-  }
-
-  async function runPreflight({ preserveStatus = false } = {}) {
-    const seq = ++state.preflightSeq;
-    const targetDir = document.getElementById('preflight-data-dir').value.trim();
-    if (!targetDir) {
-      setStatusKey('preflight-status', 'preflight-status-text', 'errEmptyPath', {}, 'error');
-      return;
-    }
-    const manifestUrl = document.getElementById('manifest-url-input').value.trim();
-    const loading = document.getElementById('preflight-loading');
-    const list = document.getElementById('preflight-list');
-    const nextBtn = document.getElementById('btn-s3-next');
-    const prevBtn = document.querySelector('[data-screen="3"] [data-prev]');
-    const browseBtn = document.getElementById('btn-browse-data-s3');
-    const recheckBtn = document.getElementById('btn-recheck');
-    const statusBox = document.getElementById('preflight-status');
-
-    state.preflightBusy = true;
-    syncGameDirInputs(targetDir);
-    if (!preserveStatus) clearStatus('preflight-status');
-    else if (statusBox) statusBox.hidden = false;
-    if (nextBtn) nextBtn.disabled = true;
-    if (prevBtn) prevBtn.disabled = true;
-    if (browseBtn) browseBtn.disabled = true;
-    if (recheckBtn) recheckBtn.disabled = true;
-    if (loading) loading.hidden = false;
-    if (list) list.replaceChildren();
-    try {
-      const rep = await invoke('run_preflight', {
-        targetDir,
-        manifestUrl: manifestUrl || null,
-        fallbackTotalBytes: null
-      });
-      if (seq !== state.preflightSeq) return;
-      state.lastPreflightReport = rep;
-      renderPreflightItems(rep);
-      state.preflightOk = Boolean(rep.canProceed);
-    } catch (err) {
-      if (seq !== state.preflightSeq) return;
-      state.preflightOk = false;
-      setStatusKey('preflight-status', 'preflight-status-text', friendlyErrorKey(err), {}, 'error');
-    } finally {
-      if (seq === state.preflightSeq) {
-        state.preflightBusy = false;
-        if (loading) loading.hidden = true;
-        if (browseBtn) browseBtn.disabled = state.busy;
-        if (recheckBtn) recheckBtn.disabled = state.busy;
-        if (prevBtn) prevBtn.disabled = state.busy;
-        if (nextBtn) nextBtn.disabled = state.busy || !state.preflightOk;
-      }
-    }
-  }
-
-  async function pickDirectory() {
-    if (state.dialogOpen) return null;
-    state.dialogOpen = true;
-    try {
-      const selected = await dialog.open({ directory: true, multiple: false });
-      return typeof selected === 'string' && selected ? selected : null;
-    } finally {
-      state.dialogOpen = false;
-    }
-  }
-
-  function portStageKeyFor(stage) {
-    const map = {
-      fetching_release: 'stageFetchingRelease',
-      verifying_signature: 'stageVerifyingSig',
-      downloading_port: 'stageDownloadingPort',
-      verifying_archive: 'stageVerifyingArchive',
-      extracting: 'stageExtracting',
-      done: 'stageDone'
+  transitionToDownloadLoop() {
+    this.clearFades();
+    this.phase = 'download';
+    const beginChase = () => {
+      if (state.audioMuted || this.phase !== 'download') return;
+      const chase = this.ensureChase();
+      chase.volume = 0;
+      chase.play()
+        .then(() => {
+          this.fadeElement(chase, VOL_CHASE, 1400, false);
+        })
+        .catch(() => {});
     };
-    return map[stage] || null;
-  }
 
-  async function bootstrap() {
-    await loadLocales();
-    const init = await invoke('get_initial_state');
-    state.setupVersion = init.setupVersion || state.setupVersion;
-    state.portRepo = init.defaultPortRepo;
-    state.portDir = init.defaultPortDir;
-    state.portInstalled = Boolean(init.isPortInstalled);
-    state.offlineBundle = init.offlineBundle || null;
-
-    document.getElementById('setup-version-badge').textContent = `v${init.setupVersion}`;
-    syncGameDirInputs(init.defaultGameDataDir);
-    document.getElementById('port-install-dir').value = init.defaultPortDir;
-    document.getElementById('manifest-url-input').value = init.defaultManifestUrl;
-
-    if (init.cachedReleaseRepo) state.portRepo = init.cachedReleaseRepo;
-    if (init.cachedReleaseMinVersion) state.minPortVersion = init.cachedReleaseMinVersion;
-    if (init.hasCachedActivation) {
-      state.activated = true;
-      state.cachedCodePrefix = init.cachedCodePrefix || 'DKN';
-      document.getElementById('btn-s2-next').disabled = false;
-    }
-
-    // Apply detected language FIRST so every dynamic banner translates cleanly!
-    applyLanguage(init.detectedLocale);
-    renderStepPills();
-  }
-
-  document.querySelectorAll('.lang-btn').forEach((btn) => {
-    btn.addEventListener('click', () => applyLanguage(btn.dataset.lang));
-  });
-  document.getElementById('welcome-lang-ar').addEventListener('click', () => applyLanguage('ar'));
-  document.getElementById('welcome-lang-en').addEventListener('click', () => applyLanguage('en'));
-
-  document.querySelectorAll('[data-next]').forEach((btn) => {
-    btn.addEventListener('click', () => goToStep(Number(btn.dataset.next)));
-  });
-  document.querySelectorAll('[data-prev]').forEach((btn) => {
-    btn.addEventListener('click', () => goToStep(Number(btn.dataset.prev)));
-  });
-
-  document.getElementById('btn-header-site').addEventListener('click', () => openExternalUrl(SITE_URL));
-  document.getElementById('btn-footer-site').addEventListener('click', () => openExternalUrl(SITE_URL));
-  document.getElementById('btn-footer-guide').addEventListener('click', () => openExternalUrl(GUIDE_URL));
-  document.getElementById('btn-footer-whatsapp').addEventListener('click', () => openExternalUrl(WHATSAPP_BASE));
-  document.getElementById('btn-header-whatsapp').addEventListener('click', () => openExternalUrl(WHATSAPP_BASE));
-  document.getElementById('btn-smartscreen-welcome').addEventListener('click', () => openExternalUrl(GUIDE_URL));
-  document.getElementById('btn-finish-guide').addEventListener('click', () => openExternalUrl(GUIDE_URL));
-  document.getElementById('btn-finish-whatsapp').addEventListener('click', () => openExternalUrl(WHATSAPP_BASE));
-  document.getElementById('btn-data-whatsapp').addEventListener('click', () => openExternalUrl(WHATSAPP_BASE));
-  document.getElementById('btn-data-update-setup').addEventListener('click', () =>
-    openExternalUrl(SETUP_LATEST_DOWNLOAD_URL)
-  );
-
-  const codeInput = document.getElementById('activation-code-input');
-  codeInput.addEventListener('input', (e) => {
-    const formatted = formatCodeInput(e.target.value, { isPaste: false });
-    e.target.value = formatted;
-    updateCodeInputHint(formatted);
-  });
-  codeInput.addEventListener('paste', (e) => {
-    const pasted = e.clipboardData?.getData('text');
-    if (!pasted) return;
-    e.preventDefault();
-    const extracted = extractPastedCode(pasted);
-    if (extracted) {
-      codeInput.value = extracted;
-      updateCodeInputHint(extracted);
-      clearStatus('activation-status');
-      return;
-    }
-    const trimmed = normalizeArabicDigits(pasted).trim();
-    if (trimmed.length <= 20 && /^[A-Za-z0-9\s-]+$/.test(trimmed) && !/\s/.test(trimmed)) {
-      const formatted = formatCodeInput(trimmed, { isPaste: false });
-      codeInput.value = formatted;
-      updateCodeInputHint(formatted);
-      clearStatus('activation-status');
+    if (this.intro && !this.intro.paused) {
+      this.fadeElement(this.intro, 0, 1400, true, beginChase);
     } else {
-      setStatusKey('activation-status', 'activation-status-text', 'pasteNoCode', {}, 'info');
+      beginChase();
     }
-  });
+  },
 
-  document.getElementById('btn-paste-code').addEventListener('click', async () => {
-    if (state.busy) return;
-    try {
-      // Native Win32 clipboard read first — zero WebView2 permission popup when empty or image-only!
-      const clipRes = await invoke('read_clipboard_text');
-      let clip = clipRes?.text ?? null;
-      if ((!clipRes || clipRes.ok === false) && navigator.clipboard?.readText) {
-        clip = await navigator.clipboard.readText();
+  pauseDownloadLoop() {
+    if (this.chase && !this.chase.paused) {
+      this.fadeElement(this.chase, 0, 500, true);
+    }
+  },
+
+  stopAll(ms = 600) {
+    this.clearFades();
+    this.phase = 'stopped';
+    if (this.intro && !this.intro.paused) this.fadeElement(this.intro, 0, ms, true);
+    if (this.chase && !this.chase.paused) this.fadeElement(this.chase, 0, ms, true);
+  },
+
+  applyMute(muted) {
+    this.clearFades();
+    if (muted) {
+      if (this.intro && !this.intro.paused) this.fadeElement(this.intro, 0, 260, true);
+      if (this.chase && !this.chase.paused) this.fadeElement(this.chase, 0, 260, true);
+    } else if (this.phase === 'download' && state.downloading) {
+      const chase = this.ensureChase();
+      chase.volume = 0;
+      chase.play().then(() => this.fadeElement(chase, VOL_CHASE, 600, false)).catch(() => {});
+    } else if (!this.introPlayed && this.phase === 'idle') {
+      this.startOpeningTrack();
+    } else if (this.phase === 'intro' && this.intro && this.intro.paused && this.intro.currentTime < this.intro.duration) {
+      this.intro.volume = 0;
+      this.intro.play().then(() => this.fadeElement(this.intro, VOL_SETUP, 500, false)).catch(() => {});
+    }
+  },
+};
+
+function updateAudioButtonUi() {
+  const btn = $('btnAudioToggle');
+  $('icoAudioOn').toggleAttribute('hidden', state.audioMuted);
+  $('icoAudioOff').toggleAttribute('hidden', !state.audioMuted);
+  btn.classList.toggle('is-muted', state.audioMuted);
+  btn.setAttribute('aria-pressed', String(state.audioMuted));
+  btn.title = state.audioMuted ? t('unmuteMusic') : t('muteMusic');
+}
+
+function applyTranslations() {
+  state.dict = dictionaries[state.lang] || dictionaries.en;
+  document.documentElement.lang = state.lang;
+  document.documentElement.dir = state.lang === 'ar' ? 'rtl' : 'ltr';
+
+  $('btnLangToggle').textContent = state.lang === 'ar' ? 'English' : 'العربية';
+  $('txtSupportHeader').textContent = t('supportHeader');
+  $('txtShowcaseChip').textContent = t('showcaseChip');
+  $('txtShowcaseTitle').textContent = t('showcaseTitle');
+  $('lblStep1').textContent = t('step1');
+  $('lblStep2').textContent = t('step2');
+  $('lblStep3').textContent = t('step3');
+  $('lblStep4').textContent = t('step4');
+  $('lblStep5').textContent = t('step5');
+
+  $('s1Kicker').textContent = t('s1Kicker');
+  $('s1Title').textContent = t('s1Title');
+  $('s1Lead').textContent = t('s1Lead');
+  $('btnNext1').textContent = t('continueBtn');
+
+  $('s2Kicker').textContent = t('s2Kicker');
+  $('s2Title').textContent = t('s2Title');
+  $('s2Lead').textContent = t('s2Lead');
+  $('lblCode').textContent = t('lblCode');
+  $('btnPasteCode').textContent = t('pasteBtn');
+  $('btnCodeWhatsApp').textContent = t('codeSupportBtn');
+  $('btnBack2').textContent = t('backBtn');
+  $('btnActivate').textContent = t('activateBtn');
+
+  $('s3Kicker').textContent = t('s3Kicker');
+  $('s3Title').textContent = t('s3Title');
+  $('s3Lead').textContent = t('s3Lead');
+  $('lblChooseDrive').textContent = t('lblChooseDrive');
+  $('btnBrowseCustom').textContent = t('browseCustom');
+  $('lblLayoutGame').textContent = t('lblLayoutGame');
+  $('lblLayoutPort').textContent = t('lblLayoutPort');
+  $('btnBack3').textContent = t('backBtn');
+  $('btnNext3').textContent = t('btnNext3');
+
+  $('s4Kicker').textContent = t('s4Kicker');
+  $('s4Title').textContent = t('s4Title');
+  $('s4Lead').textContent = t('s4Lead');
+  if (!state.downloading && !state.downloadDone && !state.downloadPaused) {
+    $('dlCurrentFile').textContent = t('dlReady');
+  }
+  $('btnPauseDownload').textContent = t('btnPause');
+  $('btnRepairFiles').textContent = t('btnRepair');
+  $('btnBack4').textContent = t('backBtn');
+  $('btnNext4').textContent = t('btnNext4');
+
+  $('s5Kicker').textContent = t('s5Kicker');
+  $('s5Title').textContent = t(state.portInstalled ? 's5TitleDone' : 's5Title');
+  $('s5Lead').textContent = t(state.portInstalled ? 's5LeadDone' : 's5Lead');
+  if (state.portInstalled) {
+    $('portStageTitle').textContent = t('portReadyTitle');
+    $('portStageDesc').textContent = t('portReadyDesc');
+  }
+  $('lblSumGame').textContent = t('lblLayoutGame');
+  $('lblSumPort').textContent = t('lblLayoutPort');
+  $('btnRetryPort').textContent = t('portRetry');
+  $('btnCloseSetup').textContent = t('btnCloseSetup');
+  $('btnLaunchPort').textContent = t('btnLaunchPort');
+
+  $('cardEn').classList.toggle('is-selected', state.lang === 'en');
+  $('cardAr').classList.toggle('is-selected', state.lang === 'ar');
+
+  if (state.wizard?.hasCachedActivation && state.wizard?.cachedCodePrefix && !$('inputCode').value.trim()) {
+    setBanner('activationStatus', t('cachedReady', { prefix: `${state.wizard.cachedCodePrefix}-****` }), 'ok');
+  }
+  if (state.setupUpdate?.updateAvailable) {
+    $('txtSetupUpdate').textContent = t('updateSetup', { ver: state.setupUpdate.latestVersion });
+  }
+  updateAudioButtonUi();
+  updateDownloadButtons();
+  renderDriveCards();
+}
+
+function goStep(n) {
+  state.step = n;
+  for (let i = 1; i <= 5; i++) {
+    const sec = $(`step-${i}`);
+    if (sec) sec.hidden = i !== n;
+  }
+  for (const li of document.querySelectorAll('#stepperRail .rail-step')) {
+    const s = Number(li.dataset.step);
+    li.classList.toggle('is-active', s === n);
+    li.classList.toggle('is-done', s < n);
+  }
+  if (n === 3) void refreshPreflightAndDrives();
+  if (n === 4) {
+    $('dlTargetPath').textContent = state.selectedGameDir;
+    updateDownloadButtons();
+  }
+  if (n === 5 && !state.portInstalled && !state.portInstalling) {
+    void installPortStep();
+  }
+}
+
+function setBanner(id, msg, kind = '') {
+  const el = $(id);
+  if (!el) return;
+  if (!msg) {
+    el.hidden = true;
+    el.textContent = '';
+    el.className = 'status-banner';
+    return;
+  }
+  el.hidden = false;
+  el.textContent = msg;
+  el.className = `status-banner${kind ? ' ' + kind : ''}`;
+}
+
+function formatGb(bytes) {
+  return (bytes / (1024 * 1024 * 1024)).toFixed(1);
+}
+
+function renderDriveCards() {
+  const grid = $('driveGrid');
+  if (!grid) return;
+  if (!state.drives.length) {
+    grid.innerHTML = '';
+    return;
+  }
+  grid.innerHTML = '';
+  for (const d of state.drives) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    const selected = state.selectedGameDir.toLowerCase() === d.gameDir.toLowerCase();
+    const disabled = !d.isNtfs || !d.enoughSpace;
+    card.className = `drive-card${selected ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}`;
+
+    const freeGb = formatGb(d.freeBytes);
+    let badgeText = '';
+    let badgeClass = '';
+    if (!d.isNtfs) {
+      badgeText = t('driveFat32');
+      badgeClass = ' bad';
+    } else if (d.hasExistingGame) {
+      badgeText = t('driveExisting');
+      badgeClass = ' existing';
+    } else if (!d.enoughSpace) {
+      badgeText = t('driveTooSmall');
+      badgeClass = ' bad';
+    } else if (d.recommended) {
+      badgeText = t('driveRecommended');
+    }
+
+    card.innerHTML = `
+      <div class="drive-top">
+        <span class="drive-name">${d.letter}\\ ${d.label ? `(${d.label})` : ''}</span>
+        ${badgeText ? `<span class="drive-badge${badgeClass}">${badgeText}</span>` : ''}
+      </div>
+      <span class="drive-meta">${t('driveFree', { gb: freeGb })} · ${d.filesystem}</span>
+    `;
+    card.addEventListener('click', () => {
+      state.selectedGameDir = d.gameDir;
+      state.selectedPortDir = d.portDir;
+      updateLayoutPreview();
+      renderDriveCards();
+      void runPreflightForSelected();
+    });
+    grid.appendChild(card);
+  }
+}
+
+function updateLayoutPreview() {
+  $('previewGameDir').textContent = state.selectedGameDir;
+  $('previewPortDir').textContent = state.selectedPortDir;
+}
+
+async function runPreflightForSelected() {
+  const strip = $('pcChecksStrip');
+  const nextBtn = $('btnNext3');
+  nextBtn.disabled = true;
+  if (!state.selectedGameDir) return;
+  try {
+    const manifestUrl = state.wizard?.defaultManifestUrl || 'https://cdn.dukkangames.com/data/data-manifest.json';
+    const report = await invoke('run_preflight', {
+      manifestUrl,
+      targetDir: state.selectedGameDir,
+    });
+    strip.innerHTML = '';
+    for (const c of report.checks.filter((x) => ['os', 'gpu', 'vcpp', 'filesystem', 'disk_space'].includes(x.id)).slice(0, 3)) {
+      const div = document.createElement('div');
+      const cls = c.level === 'green' ? 'ok' : c.level === 'yellow' ? 'warn' : 'bad';
+      div.className = `check-pill ${cls}`;
+      const title = state.lang === 'ar' ? c.titleAr : c.titleEn;
+      const span = document.createElement('span');
+      span.textContent = title;
+      div.appendChild(span);
+      if (c.actionKind === 'install_vcpp') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pill-action';
+        btn.textContent = t('installVcppBtn');
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            const res = await invoke('install_vcpp_runtime');
+            setBanner('preflightStatus', state.lang === 'ar' ? res.messageAr : res.messageEn, res.ok ? 'ok' : 'err');
+            await runPreflightForSelected();
+          } catch (err) {
+            setBanner('preflightStatus', String(err), 'err');
+          } finally {
+            btn.disabled = false;
+          }
+        });
+        div.appendChild(btn);
       }
-      if (clip) {
-        const extracted = extractPastedCode(clip);
-        if (extracted) {
-          codeInput.value = extracted;
-          updateCodeInputHint(extracted);
-          clearStatus('activation-status');
-          codeInput.focus();
-        } else {
-          setStatusKey('activation-status', 'activation-status-text', 'pasteNoCode', {}, 'info');
-          codeInput.focus();
-        }
-      } else {
-        setStatusKey('activation-status', 'activation-status-text', 'pasteEmpty', {}, 'info');
-        codeInput.focus();
-      }
-    } catch {
-      setStatusKey('activation-status', 'activation-status-text', 'pasteFailed', {}, 'info');
-      codeInput.focus();
+      strip.appendChild(div);
     }
-  });
 
-  document.getElementById('btn-use-cached').addEventListener('click', () => {
-    if (state.busy) return;
-    state.activated = true;
-    goToStep(3);
-  });
-  document.getElementById('btn-activation-continue-inline').addEventListener('click', () => {
-    if (!state.busy && state.activated) goToStep(3);
-  });
+    const blocking = report.checks.find((c) => c.level === 'red');
+    if (blocking) {
+      state.preflightOk = false;
+      setBanner('preflightStatus', state.lang === 'ar' ? blocking.detailAr : blocking.detailEn, 'err');
+    } else {
+      state.preflightOk = Boolean(report.canProceed);
+      setBanner('preflightStatus', '');
+    }
+    nextBtn.disabled = !state.preflightOk;
+  } catch (err) {
+    state.preflightOk = false;
+    setBanner('preflightStatus', String(err), 'err');
+  }
+}
 
-  document.getElementById('activation-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    if (state.busy) return;
-    const waBtn = document.getElementById('btn-activation-whatsapp');
-    const inlineNext = document.getElementById('btn-activation-continue-inline');
-    setBusy(true);
-    waBtn.hidden = true;
-    inlineNext.hidden = true;
-    try {
-      const res = await invoke('activate_code', {
-        code: codeInput.value
-      });
-      setStatusLocalized('activation-status', 'activation-status-text', res.messageEn, res.messageAr, res.ok ? 'ok' : 'error');
-      if (res.ok) {
-        state.activated = true;
-        codeInput.setAttribute('aria-invalid', 'false');
-        if (res.release?.repo) state.portRepo = res.release.repo;
-        if (res.release?.minVersion) state.minPortVersion = res.release.minVersion;
-        inlineNext.hidden = false;
-      } else {
-        codeInput.setAttribute('aria-invalid', 'true');
-        if (res.whatsappUrl) {
-          waBtn.hidden = false;
-          waBtn.onclick = () => openExternalUrl(res.whatsappUrl);
-        }
-      }
-    } catch (err) {
-      setStatusKey('activation-status', 'activation-status-text', friendlyErrorKey(err), {}, 'error');
-    } finally {
-      setBusy(false);
-      if (state.activated && !inlineNext.hidden) {
-        inlineNext.focus();
-      }
+async function refreshPreflightAndDrives() {
+  $('pcChecksStrip').innerHTML = `<div class="check-pill">${t('checkingPc')}</div>`;
+  try {
+    if (!state.manifest) {
+      const manifestUrl = state.wizard?.defaultManifestUrl || 'https://cdn.dukkangames.com/data/data-manifest.json';
+      state.manifest = await invoke('fetch_manifest_info', { manifestUrl }).catch(() => null);
     }
-  });
+    const reqBytes = state.manifest?.totalBytes || 0;
+    const drives = await invoke('list_drives', { requiredBytes: reqBytes });
+    state.drives = drives || [];
+    if (!state.selectedGameDir && drives.length) {
+      const pick = drives.find((d) => d.recommended) || drives[0];
+      state.selectedGameDir = pick.gameDir;
+      state.selectedPortDir = pick.portDir;
+    } else if (state.selectedGameDir) {
+      const layout = await invoke('derive_target_layout', { selectedPath: state.selectedGameDir });
+      state.selectedGameDir = layout.gameDir;
+      state.selectedPortDir = layout.portDir;
+    }
+    updateLayoutPreview();
+    renderDriveCards();
+    await runPreflightForSelected();
+  } catch (err) {
+    setBanner('preflightStatus', String(err), 'err');
+  }
+}
 
-  document.getElementById('btn-browse-data-s3').addEventListener('click', async () => {
-    if (state.preflightBusy || state.busy) return;
-    const picked = await pickDirectory();
-    if (picked) {
-      syncGameDirInputs(picked);
-      await runPreflight();
-    }
-  });
-  document.getElementById('btn-recheck').addEventListener('click', () => {
-    if (!state.preflightBusy && !state.busy) runPreflight();
-  });
+function updateDownloadButtons() {
+  const startBtn = $('btnStartDownload');
+  const pauseBtn = $('btnPauseDownload');
+  const repairBtn = $('btnRepairFiles');
+  const nextBtn = $('btnNext4');
 
-  document.getElementById('btn-browse-port').addEventListener('click', async () => {
-    if (state.busy) return;
-    const picked = await pickDirectory();
-    if (picked) {
-      document.getElementById('port-install-dir').value = picked;
-      state.portDir = picked;
-      state.portInstalled = false;
-      renderPortInstalledUi();
-      await refreshPortInstalled(picked);
-    }
-  });
-  document.getElementById('port-install-dir').addEventListener('input', (e) => {
-    const dir = e.target.value.trim();
-    state.portDir = dir;
-    state.portInstalled = false;
-    renderPortInstalledUi();
-    refreshPortInstalled(dir);
-  });
+  if (state.downloading) {
+    startBtn.hidden = true;
+    pauseBtn.hidden = false;
+    repairBtn.hidden = true;
+    nextBtn.hidden = true;
+    $('btnBack4').disabled = true;
+  } else if (state.downloadDone) {
+    startBtn.hidden = true;
+    pauseBtn.hidden = true;
+    repairBtn.hidden = true;
+    nextBtn.hidden = false;
+    $('btnBack4').disabled = false;
+  } else {
+    startBtn.hidden = false;
+    startBtn.textContent = state.downloadPaused ? t('btnResume') : t('btnDownload');
+    pauseBtn.hidden = true;
+    $('btnBack4').disabled = false;
+  }
+}
 
-  document.getElementById('btn-install-port').addEventListener('click', async () => {
-    if (state.busy) return;
-    const installDir = document.getElementById('port-install-dir').value.trim();
-    if (!installDir) {
-      setStatusKey('port-status', 'port-status-text', 'errEmptyPath', {}, 'error');
-      document.getElementById('port-install-dir')?.focus();
-      return;
-    }
-    setBusy(true);
-    state.portDir = installDir;
-    setProgress('port-progress-bar', null);
-    setPortProgressStage('stageFetchingRelease');
-    document.getElementById('port-progress-pct').textContent = '…';
-    try {
-      const res = await invoke('install_port', {
-        repo: state.portRepo,
-        minPortVersion: state.minPortVersion || null,
-        installDir,
-        language: state.lang,
-        gamePath: state.gameDataDir || null,
-        createShortcuts: document.getElementById('chk-shortcuts').checked
-      });
-      state.portInstalled = true;
-      renderPortInstalledUi();
-      setStatusKey('port-status', 'port-status-text', 'portInstalledOk', { version: res.version }, 'ok');
-      setProgress('port-progress-bar', 100);
-      setPortProgressStage('stageDone');
-      document.getElementById('port-progress-pct').textContent = '100%';
-    } catch (err) {
-      setProgress('port-progress-bar', 0);
-      setPortProgressStage('readyLabel');
-      document.getElementById('port-progress-pct').textContent = '0%';
-      setStatusKey('port-status', 'port-status-text', friendlyErrorKey(err), {}, 'error');
-    } finally {
-      setBusy(false);
-      if (state.portInstalled) {
-        document.getElementById('btn-s4-next').focus();
-      }
-    }
-  });
+function handleProgressEvent(ev) {
+  const total = ev.totalBytes || 0;
+  const done = ev.bytesDone || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  $('dlPctText').textContent = `${pct}%`;
+  $('dlProgressFill').style.width = `${pct}%`;
+  if (total > 0) {
+    $('dlBytesText').textContent = `${formatGb(done)} / ${formatGb(total)} GB`;
+  }
+  const bps = ev.speedBps || 0;
+  if (bps > 1024) {
+    const mbps = (bps / (1024 * 1024)).toFixed(1);
+    $('dlSpeedText').textContent = `${mbps} MB/s`;
+  } else {
+    $('dlSpeedText').textContent = '—';
+  }
+  if (ev.etaSeconds != null && ev.etaSeconds > 0) {
+    $('dlEtaText').textContent =
+      ev.etaSeconds >= 60
+        ? t('dlEtaMinutes', { min: Math.ceil(ev.etaSeconds / 60) })
+        : t('dlEtaSeconds', { sec: ev.etaSeconds });
+  } else {
+    $('dlEtaText').textContent = '';
+  }
+  if (ev.currentFile) {
+    $('dlCurrentFile').textContent = ev.currentFile;
+  }
+}
 
-  document.getElementById('btn-check-manifest').addEventListener('click', async () => {
-    if (state.busy) return;
-    const url = document.getElementById('manifest-url-input').value.trim();
-    if (!url) {
-      state.manifestInfo = null;
-      state.manifestErrorKey = 'errEmptyPath';
-      renderManifestSummary();
-      return;
-    }
-    setBusy(true);
-    try {
-      const info = await invoke('fetch_manifest_info', { manifestUrl: url });
-      state.manifestInfo = info;
-      state.manifestErrorKey = null;
-      renderManifestSummary();
-      if (info.updateRequired) {
-        showDataOutcomeKey(
-          false,
-          'setupUpdateRequired',
-          { current: state.setupVersion, required: info.minClientVersion },
-          { offerUpdate: true, resetReady: false }
-        );
-      }
-    } catch (err) {
-      state.manifestInfo = null;
-      state.manifestErrorKey = friendlyErrorKey(err);
-      renderManifestSummary();
-    } finally {
-      setBusy(false);
-    }
-  });
+async function runGameDownload() {
+  state.downloading = true;
+  state.downloadDone = false;
+  $('btnRepairFiles').hidden = true;
+  setBanner('downloadStatus', '');
+  $('dlCurrentFile').textContent = t('dlStarting');
+  updateDownloadButtons();
+  audioCtrl.transitionToDownloadLoop();
 
-  document.getElementById('btn-data-continue-inline').addEventListener('click', () => {
-    if (state.dataReady) goToStep(6);
-  });
-
-  function applyDataOutcomeChrome(
-    ok,
-    { offerHelp = false, offerUpdate = false, resetReady = true } = {}
-  ) {
-    const inlineNext = document.getElementById('btn-data-continue-inline');
-    const updateBtn = document.getElementById('btn-data-update-setup');
-    const waBtn = document.getElementById('btn-data-whatsapp');
-    if (inlineNext) {
-      inlineNext.hidden = !ok;
-      if (ok) inlineNext.disabled = false;
-    }
-    if (updateBtn) {
-      updateBtn.hidden = ok || !offerUpdate;
-    }
-    if (waBtn) waBtn.hidden = ok || !offerHelp;
-    if (ok) {
-      state.dataReady = true;
+  try {
+    const manifestUrl = state.wizard?.defaultManifestUrl || 'https://cdn.dukkangames.com/data/data-manifest.json';
+    const out = await invoke('start_game_download', {
+      manifestUrl,
+      targetDir: state.selectedGameDir,
+      mode: 'full',
+    });
+    state.downloading = false;
+    if (out.status === 'completed') {
+      state.downloadDone = true;
       state.downloadPaused = false;
-      const btnFull = document.getElementById('btn-start-full');
-      if (btnFull) btnFull.textContent = t('btnDownloadFull');
-      document.getElementById('btn-s5-next').disabled = false;
-      inlineNext?.focus();
+      $('dlPctText').textContent = '100%';
+      $('dlProgressFill').style.width = '100%';
+      $('dlEtaText').textContent = '';
+      $('dlCurrentFile').textContent = t('dlComplete', { count: out.filesVerified });
+      setBanner('downloadStatus', state.lang === 'ar' ? out.messageAr : out.messageEn, 'ok');
+      audioCtrl.pauseDownloadLoop();
+    } else if (out.status === 'paused_aborted') {
+      state.downloadPaused = true;
+      $('dlCurrentFile').textContent = t('dlPaused');
+      setBanner('downloadStatus', state.lang === 'ar' ? out.messageAr : out.messageEn);
+      audioCtrl.pauseDownloadLoop();
     } else {
-      if (resetReady) {
-        state.dataReady = false;
-        document.getElementById('btn-s5-next').disabled = true;
-      }
-      if (offerUpdate) {
-        updateBtn?.focus();
-      }
+      state.downloadPaused = true;
+      $('btnRepairFiles').hidden = false;
+      setBanner('downloadStatus', state.lang === 'ar' ? out.messageAr : out.messageEn, 'err');
+      audioCtrl.pauseDownloadLoop();
     }
+  } catch (err) {
+    state.downloading = false;
+    state.downloadPaused = true;
+    $('btnRepairFiles').hidden = false;
+    setBanner('downloadStatus', String(err), 'err');
+    audioCtrl.pauseDownloadLoop();
+  } finally {
+    updateDownloadButtons();
   }
+}
 
-  function showDataOutcomeLocalized(ok, msgEn, msgAr, opts = {}) {
-    const kind = ok ? 'ok' : opts.infoOnly ? 'info' : 'error';
-    setStatusLocalized('data-status', 'data-status-text', msgEn, msgAr, kind);
-    applyDataOutcomeChrome(ok, opts);
+async function runRepairFiles() {
+  state.downloading = true;
+  $('btnRepairFiles').hidden = true;
+  setBanner('downloadStatus', '');
+  updateDownloadButtons();
+  try {
+    const manifestUrl = state.wizard?.defaultManifestUrl || 'https://cdn.dukkangames.com/data/data-manifest.json';
+    const rep = await invoke('verify_or_repair_data', {
+      manifestUrl,
+      targetDir: state.selectedGameDir,
+      refetchMissing: true,
+    });
+    state.downloading = false;
+    if (rep.ok) {
+      state.downloadDone = true;
+      $('dlPctText').textContent = '100%';
+      $('dlProgressFill').style.width = '100%';
+      setBanner('downloadStatus', state.lang === 'ar' ? rep.messageAr : rep.messageEn, 'ok');
+    } else {
+      $('btnRepairFiles').hidden = false;
+      setBanner('downloadStatus', state.lang === 'ar' ? rep.messageAr : rep.messageEn, 'err');
+    }
+  } catch (err) {
+    state.downloading = false;
+    $('btnRepairFiles').hidden = false;
+    setBanner('downloadStatus', String(err), 'err');
+  } finally {
+    updateDownloadButtons();
   }
+}
 
-  function showDataOutcomeKey(ok, key, vars = {}, opts = {}) {
-    const kind = ok ? 'ok' : opts.infoOnly ? 'info' : 'error';
-    setStatusKey('data-status', 'data-status-text', key, vars, kind);
-    applyDataOutcomeChrome(ok, opts);
+async function installPortStep() {
+  state.portInstalling = true;
+  $('btnRetryPort').hidden = true;
+  $('btnLaunchPort').disabled = true;
+  setBanner('portStatusBanner', '');
+  $('portStageTitle').textContent = t('portPreparing');
+  $('portStageDesc').textContent = t('portDownloading');
+  $('portProgressFill').style.width = '18%';
+
+  try {
+    const res = await invoke('install_port', {
+      repo: state.wizard?.cachedReleaseRepo || state.wizard?.defaultPortRepo || 'Lhbsh12/dukkangames-port',
+      minPortVersion: state.wizard?.cachedReleaseMinVersion || null,
+      installDir: state.selectedPortDir,
+      language: state.lang,
+      gamePath: state.selectedGameDir,
+      createShortcuts: true,
+    });
+    state.portInstalling = false;
+    state.portInstalled = true;
+    $('portProgressFill').style.width = '100%';
+    $('s5Title').textContent = t('s5TitleDone');
+    $('s5Lead').textContent = t('s5LeadDone');
+    $('portStageTitle').textContent = t('portReadyTitle');
+    $('portStageDesc').textContent = t('portReadyDesc');
+    $('sumGamePath').textContent = state.selectedGameDir;
+    $('sumPortPath').textContent = res.installDir || state.selectedPortDir;
+    $('portSummaryBox').hidden = false;
+    $('btnCloseSetup').hidden = false;
+    $('btnLaunchPort').disabled = false;
+  } catch (err) {
+    state.portInstalling = false;
+    $('btnRetryPort').hidden = false;
+    setBanner('portStatusBanner', String(err), 'err');
   }
+}
 
-  async function runDownload(mode) {
-    if (state.busy) return;
-    const url = document.getElementById('manifest-url-input').value.trim();
-    const targetDir = document.getElementById('preflight-data-dir').value.trim();
-    if (!url || !targetDir) {
-      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
+function wireEvents() {
+  $('btnWinMin').addEventListener('click', () => void getCurrentWindow().minimize());
+  $('btnWinClose').addEventListener('click', () => {
+    audioCtrl.stopAll(100);
+    void getCurrentWindow().close();
+  });
+
+  $('btnAudioToggle').addEventListener('click', async () => {
+    state.audioMuted = !state.audioMuted;
+    updateAudioButtonUi();
+    audioCtrl.applyMute(state.audioMuted);
+    try {
+      await invoke('set_audio_muted', { muted: state.audioMuted });
+    } catch {}
+  });
+
+  $('btnLangToggle').addEventListener('click', () => {
+    state.lang = state.lang === 'ar' ? 'en' : 'ar';
+    applyTranslations();
+  });
+  $('cardEn').addEventListener('click', () => {
+    state.lang = 'en';
+    applyTranslations();
+  });
+  $('cardAr').addEventListener('click', () => {
+    state.lang = 'ar';
+    applyTranslations();
+  });
+
+  $('btnSupportHeader').addEventListener('click', () => void invoke('open_external_url', { url: 'https://wa.me/962776473265' }));
+  $('btnCodeWhatsApp').addEventListener('click', () => void invoke('open_external_url', { url: 'https://wa.me/962776473265' }));
+  $('btnGuideHeader').addEventListener('click', () => void invoke('open_external_url', { url: 'https://dukkangames.com/launcher-guide' }));
+
+  $('btnNext1').addEventListener('click', () => goStep(2));
+  $('btnBack2').addEventListener('click', () => goStep(1));
+  $('btnBack3').addEventListener('click', () => goStep(2));
+  $('btnNext3').addEventListener('click', () => {
+    if (state.preflightOk) goStep(4);
+    else setBanner('preflightStatus', t('driveSelectFirst'), 'err');
+  });
+  $('btnBack4').addEventListener('click', () => goStep(3));
+  $('btnNext4').addEventListener('click', () => goStep(5));
+
+  $('btnPasteCode').addEventListener('click', async () => {
+    const clip = await invoke('read_clipboard_text').catch(() => null);
+    if (clip?.text) {
+      $('inputCode').value = clip.text;
+    } else if (navigator.clipboard?.readText) {
+      const txt = await navigator.clipboard.readText().catch(() => '');
+      if (txt) $('inputCode').value = txt.trim();
+    }
+  });
+
+  $('inputCode').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('btnActivate').click();
+  });
+
+  $('btnActivate').addEventListener('click', async () => {
+    const raw = $('inputCode').value.trim();
+    if (!raw && state.wizard?.hasCachedActivation) {
+      goStep(3);
       return;
     }
-    state.lastDownloadMode = mode;
-    const btnFull = document.getElementById('btn-start-full');
-    setBusy(true, { cancellable: true });
-    startDataProgress('startingDownload');
+    $('btnActivate').disabled = true;
+    $('btnActivate').textContent = t('activatingBtn');
+    setBanner('activationStatus', '');
+    $('btnCodeWhatsApp').hidden = true;
     try {
-      const out = await invoke('start_game_download', {
-        manifestUrl: url,
-        targetDir,
-        mode
-      });
-      const ok = out.status === 'completed' || out.status === 'selective_completed';
-      const paused = out.status === 'paused_aborted' || out.status === 'paused_disk_full';
-      const pausedByUser = out.status === 'paused_aborted';
-      const needsUpdate = out.status === 'update_required';
-      if (paused) {
-        state.downloadPaused = true;
-        btnFull.textContent = t('btnResumeDownload');
-      } else if (ok) {
-        state.downloadPaused = false;
-        btnFull.textContent = t('btnDownloadFull');
-      }
-      if (!ok && out.status === 'failed') {
-        const adv = document.getElementById('advanced-download-tools');
-        if (adv) adv.open = true;
-      }
-      if (ok) {
-        syncGameDirInputs(targetDir);
-      }
-      finalizeDataProgress(ok ? 'completed' : paused ? 'paused' : 'reset');
-      showDataOutcomeLocalized(ok, out.messageEn, out.messageAr, {
-        offerUpdate: needsUpdate,
-        offerHelp: !ok && !pausedByUser && !needsUpdate,
-        infoOnly: pausedByUser
-      });
-    } catch (err) {
-      const adv = document.getElementById('advanced-download-tools');
-      if (adv) adv.open = true;
-      finalizeDataProgress('reset');
-      showDataOutcomeKey(false, friendlyErrorKey(err), {}, { offerHelp: true });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  document.getElementById('btn-start-full').addEventListener('click', () => {
-    runDownload(state.downloadPaused ? state.lastDownloadMode : 'full');
-  });
-  document.getElementById('btn-start-critical').addEventListener('click', () => runDownload('critical'));
-  document.getElementById('btn-pause-download').addEventListener('click', () => {
-    const btnPause = document.getElementById('btn-pause-download');
-    if (btnPause) btnPause.disabled = true;
-    setDataProgressLabel('pausingLabel');
-    invoke('cancel_game_download').catch(() => {});
-  });
-
-  document.getElementById('btn-repair-data').addEventListener('click', async () => {
-    if (state.busy) return;
-    const url = document.getElementById('manifest-url-input').value.trim();
-    const targetDir = document.getElementById('preflight-data-dir').value.trim();
-    if (!url || !targetDir) {
-      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
-      return;
-    }
-    setBusy(true, { cancellable: true });
-    startDataProgress('checkingFolder');
-    try {
-      const rep = await invoke('verify_or_repair_data', {
-        manifestUrl: url,
-        targetDir,
-        refetchMissing: true
-      });
-      const cancelled = Boolean(rep.cancelled);
-      const needsUpdate = Boolean(rep.updateRequired);
-      if (rep.ok) syncGameDirInputs(targetDir);
-      finalizeDataProgress(rep.ok ? 'completed' : cancelled ? 'paused' : 'reset');
-      showDataOutcomeLocalized(rep.ok, rep.messageEn, rep.messageAr, {
-        offerUpdate: needsUpdate,
-        offerHelp: !rep.ok && !cancelled && !needsUpdate,
-        infoOnly: cancelled
-      });
-    } catch (err) {
-      finalizeDataProgress('reset');
-      showDataOutcomeKey(false, friendlyErrorKey(err), {}, { offerHelp: true });
-    } finally {
-      setBusy(false);
-    }
-  });
-
-  document.getElementById('btn-export-checklist').addEventListener('click', async () => {
-    if (state.busy || state.dialogOpen) return;
-    const url = document.getElementById('manifest-url-input').value.trim();
-    if (!url) {
-      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
-      return;
-    }
-    state.dialogOpen = true;
-    let destPath = null;
-    try {
-      destPath = await dialog.save({ defaultPath: 'dukkan-file-checklist.txt' });
-    } finally {
-      state.dialogOpen = false;
-    }
-    if (!destPath || state.busy) return;
-    setBusy(true);
-    try {
-      const saved = await invoke('export_checklist', { manifestUrl: url, destPath });
-      const inlineNext = document.getElementById('btn-data-continue-inline');
-      const updateBtn = document.getElementById('btn-data-update-setup');
-      const waBtn = document.getElementById('btn-data-whatsapp');
-      if (inlineNext) inlineNext.hidden = !state.dataReady;
-      if (updateBtn) updateBtn.hidden = true;
-      if (waBtn) waBtn.hidden = true;
-      setStatusKey('data-status', 'data-status-text', 'checklistSaved', { path: saved }, 'ok');
-    } catch (err) {
-      const inlineNext = document.getElementById('btn-data-continue-inline');
-      const updateBtn = document.getElementById('btn-data-update-setup');
-      const waBtn = document.getElementById('btn-data-whatsapp');
-      if (inlineNext) inlineNext.hidden = true;
-      if (updateBtn) updateBtn.hidden = true;
-      if (waBtn) waBtn.hidden = false;
-      setStatusKey('data-status', 'data-status-text', friendlyErrorKey(err), {}, 'error');
-    } finally {
-      setBusy(false);
-    }
-  });
-
-  async function importOffline(bundleDir) {
-    if (state.busy) return;
-    const targetDir = document.getElementById('preflight-data-dir').value.trim();
-    if (!bundleDir || !targetDir) {
-      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
-      return;
-    }
-    setBusy(true, { cancellable: true });
-    startDataProgress('startingImport');
-    try {
-      const rep = await invoke('import_offline_package', { bundleDir, targetDir });
-      const cancelled = Boolean(rep.cancelled);
-      const needsUpdate = Boolean(rep.updateRequired);
-      if (rep.ok) syncGameDirInputs(targetDir);
-      finalizeDataProgress(rep.ok ? 'completed' : cancelled ? 'paused' : 'reset');
-      showDataOutcomeLocalized(rep.ok, rep.messageEn, rep.messageAr, {
-        offerUpdate: needsUpdate,
-        offerHelp: !rep.ok && !cancelled && !needsUpdate,
-        infoOnly: cancelled
-      });
-    } catch (err) {
-      finalizeDataProgress('reset');
-      showDataOutcomeKey(false, friendlyErrorKey(err), {}, { offerHelp: true });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  document.getElementById('btn-import-offline-detected').addEventListener('click', () => {
-    if (!state.busy && state.offlineBundle?.bundleDir) importOffline(state.offlineBundle.bundleDir);
-  });
-  document.getElementById('btn-import-offline-browse').addEventListener('click', async () => {
-    if (state.busy) return;
-    const picked = await pickDirectory();
-    if (picked && !state.busy) importOffline(picked);
-  });
-
-  document.getElementById('btn-browse-existing').addEventListener('click', async () => {
-    if (state.busy) return;
-    const picked = await pickDirectory();
-    if (picked) {
-      document.getElementById('existing-folder-input').value = picked;
-    }
-  });
-
-  document.getElementById('btn-use-existing').addEventListener('click', async () => {
-    if (state.busy) return;
-    const targetDir = document.getElementById('existing-folder-input').value.trim();
-    if (!targetDir) {
-      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
-      document.getElementById('existing-folder-input')?.focus();
-      return;
-    }
-    const manifestUrl = document.getElementById('manifest-url-input').value.trim();
-    setBusy(true, { cancellable: true });
-    startDataProgress('checkingFolder');
-    try {
-      const res = await invoke('verify_existing_folder', {
-        targetDir,
-        manifestUrl: manifestUrl || null
-      });
-      const cancelled = Boolean(res.cancelled);
+      const res = await invoke('activate_code', { code: raw });
       if (res.ok) {
-        syncGameDirInputs(res.path);
-        finalizeDataProgress(res.verified ? 'completed' : 'reset');
+        if (res.release?.repo) state.wizard.cachedReleaseRepo = res.release.repo;
+        if (res.release?.minVersion) state.wizard.cachedReleaseMinVersion = res.release.minVersion;
+        setBanner('activationStatus', state.lang === 'ar' ? res.messageAr : res.messageEn, 'ok');
+        setTimeout(() => goStep(3), 450);
       } else {
-        finalizeDataProgress(cancelled ? 'paused' : 'reset');
-        if (!cancelled && res.verified?.verifiedOk > 0) {
-          syncGameDirInputs(res.path);
-          const adv = document.getElementById('advanced-download-tools');
-          if (adv) adv.open = true;
-        }
+        setBanner('activationStatus', state.lang === 'ar' ? res.messageAr : res.messageEn, 'err');
+        if (res.statusCode === 409) $('btnCodeWhatsApp').hidden = false;
       }
-      const needsUpdate = Boolean(res.verified?.updateRequired);
-      showDataOutcomeLocalized(res.ok, res.messageEn, res.messageAr, {
-        offerUpdate: needsUpdate,
-        offerHelp: !res.ok && !cancelled && !needsUpdate,
-        infoOnly: cancelled
-      });
     } catch (err) {
-      finalizeDataProgress('reset');
-      showDataOutcomeKey(false, friendlyErrorKey(err), {}, { offerHelp: true });
+      setBanner('activationStatus', String(err), 'err');
     } finally {
-      setBusy(false);
+      $('btnActivate').disabled = false;
+      $('btnActivate').textContent = t('activateBtn');
     }
   });
 
-  document.getElementById('btn-launch-port').addEventListener('click', async () => {
-    const btn = document.getElementById('btn-launch-port');
-    if (btn.disabled) return;
-    btn.disabled = true;
-    setStatusKey('finish-status', 'finish-status-text', 'launchingPort', {}, 'ok');
+  $('btnBrowseCustom').addEventListener('click', async () => {
+    const chosen = await open({ directory: true, multiple: false }).catch(() => null);
+    if (typeof chosen === 'string' && chosen.trim()) {
+      const layout = await invoke('derive_target_layout', { selectedPath: chosen });
+      state.selectedGameDir = layout.gameDir;
+      state.selectedPortDir = layout.portDir;
+      updateLayoutPreview();
+      renderDriveCards();
+      await runPreflightForSelected();
+    }
+  });
+
+  $('btnStartDownload').addEventListener('click', () => void runGameDownload());
+  $('btnPauseDownload').addEventListener('click', () => void invoke('cancel_game_download'));
+  $('btnRepairFiles').addEventListener('click', () => void runRepairFiles());
+  $('btnRetryPort').addEventListener('click', () => void installPortStep());
+
+  $('btnCloseSetup').addEventListener('click', async () => {
+    audioCtrl.stopAll(150);
     try {
       await invoke('finalize_port_config', {
         language: state.lang,
-        gamePath: state.gameDataDir,
-        launchNow: true,
-        portDir: state.portDir || null
+        gamePath: state.selectedGameDir,
+        launchNow: false,
+        portDir: state.selectedPortDir,
       });
-      setStatusKey('finish-status', 'finish-status-text', 'portLaunchedOk', {}, 'ok');
-      setTimeout(() => {
-        btn.disabled = false;
-      }, 2500);
+    } catch {}
+    await getCurrentWindow().close();
+  });
+
+  $('btnLaunchPort').addEventListener('click', async () => {
+    audioCtrl.stopAll(200);
+    try {
+      await invoke('finalize_port_config', {
+        language: state.lang,
+        gamePath: state.selectedGameDir,
+        launchNow: true,
+        portDir: state.selectedPortDir,
+      });
+      await getCurrentWindow().close();
+    } catch (err) {
+      setBanner('portStatusBanner', String(err), 'err');
+    }
+  });
+
+  $('btnSetupUpdate').addEventListener('click', async () => {
+    const btn = $('btnSetupUpdate');
+    btn.disabled = true;
+    $('txtSetupUpdate').textContent = t('updatingSetup');
+    try {
+      await invoke('install_setup_update');
     } catch (err) {
       btn.disabled = false;
-      setStatusKey('finish-status', 'finish-status-text', friendlyErrorKey(err), {}, 'error');
+      $('txtSetupUpdate').textContent = t('updateSetup', { ver: state.setupUpdate?.latestVersion || '' });
+      setBanner('activationStatus', String(err), 'err');
+    }
+  });
+}
+
+async function init() {
+  await loadLocales();
+  state.wizard = await invoke('get_initial_state');
+  state.lang = state.wizard?.detectedLocale === 'ar' ? 'ar' : 'en';
+  state.audioMuted = Boolean(state.wizard?.audioMuted);
+  if (state.wizard?.setupVersion) {
+    $('versionPill').textContent = `v${state.wizard.setupVersion}`;
+  }
+  state.selectedGameDir = state.wizard?.defaultGameDataDir || '';
+  state.selectedPortDir = state.wizard?.defaultPortDir || '';
+
+  applyTranslations();
+  wireEvents();
+  goStep(1);
+  audioCtrl.startOpeningTrack();
+
+  await listen('game-download-progress', (ev) => {
+    handleProgressEvent(ev.payload);
+  });
+
+  await listen('port-install-progress', (ev) => {
+    const stage = ev.payload?.stage || '';
+    if (stage === 'downloading_port' && ev.payload.totalBytes > 0) {
+      const pct = Math.min(82, 20 + Math.round((ev.payload.bytesDownloaded / ev.payload.totalBytes) * 62));
+      $('portProgressFill').style.width = `${pct}%`;
+      $('portStageDesc').textContent = t('portDownloading');
+    } else if (stage === 'extracting') {
+      $('portProgressFill').style.width = '90%';
+      $('portStageDesc').textContent = t('portExtracting');
     }
   });
 
-  listen('port-install-progress', (evt) => {
-    if (!state.busy) return;
-    const p = evt.payload;
-    if (!p) return;
-    setPortProgressStage(portStageKeyFor(p.stage), p.stage);
-    if (p.totalBytes > 0) {
-      const pct = Math.min(100, Math.round((p.bytesDownloaded / p.totalBytes) * 100));
-      setProgress('port-progress-bar', pct);
-      document.getElementById('port-progress-pct').textContent = `${pct}%`;
-    } else if (p.stage === 'done') {
-      setProgress('port-progress-bar', 100);
-      document.getElementById('port-progress-pct').textContent = '100%';
-    } else {
-      setProgress('port-progress-bar', null);
-      document.getElementById('port-progress-pct').textContent = '…';
-    }
-  });
+  // Check for newer verified DukkanGamesLauncher release non-blockingly
+  void invoke('check_setup_update')
+    .then((info) => {
+      if (info?.updateAvailable && info.verifiedSignature) {
+        state.setupUpdate = info;
+        $('txtSetupUpdate').textContent = t('updateSetup', { ver: info.latestVersion });
+        $('btnSetupUpdate').hidden = false;
+      }
+    })
+    .catch(() => {});
+}
 
-  listen('game-download-progress', (evt) => {
-    if (!state.busy) return;
-    const p = evt.payload;
-    if (!p) return;
-    if (p.stage === 'paused') {
-      setDataProgressLabel('pausedLabel');
-      return;
-    }
-    if (p.totalBytes > 0) {
-      const pct = Math.min(100, Math.round((p.bytesDone / p.totalBytes) * 100));
-      setProgress('data-progress-bar', pct);
-      document.getElementById('data-progress-pct').textContent = `${pct}%`;
-      const doneGb = (p.bytesDone / 1024 ** 3).toFixed(2);
-      const totalGb = (p.totalBytes / 1024 ** 3).toFixed(2);
-      const stageKey =
-        p.stage === 'verifying'
-          ? 'verifyingStage'
-          : p.stage === 'importing'
-            ? 'importingStage'
-            : p.stage === 'done'
-              ? 'downloadDone'
-              : 'downloadingStage';
-      setDataProgressLabel(stageKey, {
-        done: doneGb,
-        total: totalGb
-      });
-    } else {
-      setProgress('data-progress-bar', null);
-    }
-  });
-
-  bootstrap().catch((err) => {
-    console.error('[dukkangames-launcher bootstrap]', err);
-    const hasLocales = Boolean(state.locales?.en?.errBootstrap);
-    if (hasLocales) {
-      setStatusKey('welcome-status', 'welcome-status-text', 'errBootstrap', {}, 'error');
-    } else {
-      applyStatusToDom(
-        'welcome-status',
-        'welcome-status-text',
-        'Setup could not finish loading cleanly. Please reopen DukkanGamesLauncher.exe.',
-        'error'
-      );
-    }
-  });
-})();
+void init();
