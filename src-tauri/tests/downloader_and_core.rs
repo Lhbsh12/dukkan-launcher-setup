@@ -2011,6 +2011,7 @@ async fn telemetry_sends_signed_receipt_header_and_repair_enforces_min_client_ve
         activated_at: "2026-12-13T10:00:00.000Z".to_owned(),
         issued_at: Some("2026-12-13T10:00:00.000Z".to_owned()),
         signature: "c".repeat(64),
+        ed25519_sig: None,
     };
     let ok = send_telemetry_with_receipt(
         &Client::new(),

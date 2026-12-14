@@ -214,6 +214,7 @@ function applyTranslations() {
   $('s2Title').textContent = t('s2Title');
   $('s2Lead').textContent = t('s2Lead');
   $('lblChooseDrive').textContent = t('lblChooseDrive');
+  $('btnRecheckPc').textContent = t('recheckPcBtn');
   $('btnBrowseCustom').textContent = t('browseCustom');
   $('lblLayoutGame').textContent = t('lblLayoutGame');
   $('lblLayoutPort').textContent = t('lblLayoutPort');
@@ -225,6 +226,8 @@ function applyTranslations() {
   $('s3Lead').textContent = t('s3Lead');
   $('lblCode').textContent = t('lblCode');
   $('btnPasteCode').textContent = t('pasteBtn');
+  $('btnBuyCodeStep3').textContent = t('buyCodeCta');
+  $('btnBuyCodeStep3').hidden = Boolean(state.wizard?.hasCachedActivation);
   $('btnCodeWhatsApp').textContent = t('codeSupportBtn');
   $('btnBack3').textContent = t('backBtn');
   $('btnActivate').textContent = t('activateBtn');
@@ -381,7 +384,9 @@ async function runPreflightForSelected() {
     });
     strip.innerHTML = '';
     const visibleChecks = report.checks.filter(
-      (x) => ['os', 'gpu', 'vcpp', 'drive_type', 'disk_space'].includes(x.id) || (x.id === 'filesystem' && x.level !== 'green')
+      (x) =>
+        ['os', 'gpu', 'driver', 'ram', 'cpu', 'vcpp', 'drive_type', 'disk_space'].includes(x.id) ||
+        (x.id === 'filesystem' && x.level !== 'green')
     );
     for (const c of visibleChecks) {
       const div = document.createElement('div');
@@ -409,6 +414,13 @@ async function runPreflightForSelected() {
           }
         });
         div.appendChild(btn);
+      } else if (c.actionKind === 'open_driver' && c.actionUrl) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pill-action';
+        btn.textContent = (state.lang === 'ar' ? c.actionLabelAr : c.actionLabelEn) || t('downloadDriverBtn');
+        btn.addEventListener('click', () => invoke('open_external_url', { url: c.actionUrl }));
+        div.appendChild(btn);
       }
       strip.appendChild(div);
     }
@@ -417,8 +429,8 @@ async function runPreflightForSelected() {
     if (blocking) {
       state.preflightOk = false;
       setBanner('preflightStatus', state.lang === 'ar' ? blocking.detailAr : blocking.detailEn, 'err');
-      if (blocking.actionUrl) {
-        const banner = $('preflightStatus');
+      const banner = $('preflightStatus');
+      if (blocking.actionUrl && banner) {
         const linkBtn = document.createElement('button');
         linkBtn.type = 'button';
         linkBtn.className = 'link-subtle';
@@ -428,6 +440,16 @@ async function runPreflightForSelected() {
         linkBtn.addEventListener('click', () => invoke('open_external_url', { url: blocking.actionUrl }));
         banner.appendChild(document.createTextNode(' '));
         banner.appendChild(linkBtn);
+      }
+      if (banner) {
+        const recheckBtn = document.createElement('button');
+        recheckBtn.type = 'button';
+        recheckBtn.className = 'link-subtle';
+        recheckBtn.style.marginInlineStart = '10px';
+        recheckBtn.textContent = t('recheckPcBtn');
+        recheckBtn.addEventListener('click', () => void refreshPreflightAndDrives());
+        banner.appendChild(document.createTextNode(' '));
+        banner.appendChild(recheckBtn);
       }
     } else {
       state.preflightOk = Boolean(report.canProceed);
@@ -679,7 +701,9 @@ function wireEvents() {
 
   $('btnSupportHeader').addEventListener('click', () => void invoke('open_external_url', { url: 'https://wa.me/962776473265' }));
   $('btnCodeWhatsApp').addEventListener('click', () => void invoke('open_external_url', { url: 'https://wa.me/962776473265' }));
+  $('btnBuyCodeStep3').addEventListener('click', () => void invoke('open_external_url', { url: 'https://dukkangames.com/gta-vi' }));
   $('btnGuideHeader').addEventListener('click', () => void invoke('open_external_url', { url: 'https://dukkangames.com/launcher-guide' }));
+  $('btnRecheckPc').addEventListener('click', () => void refreshPreflightAndDrives());
 
   $('btnNext1').addEventListener('click', () => goStep(2));
   $('btnBack2').addEventListener('click', () => goStep(1));

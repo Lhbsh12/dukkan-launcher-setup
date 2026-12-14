@@ -12,7 +12,7 @@
         <div class="titlebar-left" data-tauri-drag-region>
           <img class="titlebar-logo" src="assets/logo.png" alt="" aria-hidden="true" />
           <span class="titlebar-title" data-tauri-drag-region>DukkanGames Setup</span>
-          <span class="version-pill" id="versionPill">v2.2.0</span>
+          <span class="version-pill" id="versionPill">v2.3.0</span>
         </div>
         <div class="titlebar-actions">
           <button type="button" class="pill-btn" id="btnSetupUpdate" hidden>
@@ -118,7 +118,10 @@
             <div class="drive-section">
               <div class="drive-section-head">
                 <span class="field-label" id="lblChooseDrive">Select SSD Drive</span>
-                <button type="button" class="link-subtle" id="btnBrowseCustom">Browse custom folder…</button>
+                <div class="head-actions">
+                  <button type="button" class="link-subtle" id="btnRecheckPc">Re-Check PC</button>
+                  <button type="button" class="link-subtle" id="btnBrowseCustom">Browse custom folder…</button>
+                </div>
               </div>
               <div class="drive-grid" id="driveGrid"></div>
             </div>
@@ -156,7 +159,10 @@
                 <button type="button" class="btn btn-ghost" id="btnPasteCode">Paste</button>
               </div>
               <div class="status-banner" id="activationStatus" hidden></div>
-              <button type="button" class="btn btn-ghost btn-sm" id="btnCodeWhatsApp" hidden>Contact WhatsApp Support ↗</button>
+              <div class="step3-cta-row">
+                <button type="button" class="btn btn-ghost btn-sm btn-buy-step3" id="btnBuyCodeStep3">Your PC Is Ready! Buy 1-PC Code (5 JOD) →</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnCodeWhatsApp" hidden>Contact WhatsApp Support ↗</button>
+              </div>
             </div>
             <div class="pane-spacer"></div>
             <div class="pane-footer between">

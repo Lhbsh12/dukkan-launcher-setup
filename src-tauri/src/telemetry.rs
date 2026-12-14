@@ -120,6 +120,7 @@ mod tests {
             activated_at: "2026-12-13T10:00:00.000Z".to_owned(),
             issued_at: Some("2026-12-13T10:00:00.000Z".to_owned()),
             signature: "b".repeat(64),
+            ed25519_sig: None,
         };
         let encoded = encode_receipt_header(&receipt).expect("receipt header should encode");
         assert!(encoded.is_ascii());

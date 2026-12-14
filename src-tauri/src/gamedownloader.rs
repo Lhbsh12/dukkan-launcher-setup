@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use futures_util::StreamExt;
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{ED25519, UnparsedPublicKey},
@@ -22,14 +22,78 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::{
-    activation::{ActivationReceipt, atomic_write_bytes},
+    activation::{ActivationReceipt, atomic_write_bytes, encode_receipt_header},
     installer::{SETUP_VERSION, check_min_client_version, sha256_file_hex},
     preflight::{
         DiskSpaceProvider, FilesystemChecker, OsSystemProvider, format_gb, is_fat32_or_fat,
-        probe_mirrors, validate_target_filesystem,
+        probe_mirrors, required_space_with_headroom, validate_target_filesystem,
     },
     telemetry::{TelemetryReport, sanitize_host_label, send_telemetry_with_receipt},
 };
+
+pub fn should_attach_receipt_url(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|host| {
+            let h = host.to_ascii_lowercase();
+            h == "dukkangames.com"
+                || h.ends_with(".dukkangames.com")
+                || h == "127.0.0.1"
+                || h == "localhost"
+                || h == "[::1]"
+        })
+    })
+}
+
+fn attach_receipt_header(
+    req: RequestBuilder,
+    url: &str,
+    receipt: Option<&ActivationReceipt>,
+) -> RequestBuilder {
+    if let Some(r) = receipt
+        && !r.signature.is_empty()
+        && should_attach_receipt_url(url)
+        && let Ok(encoded) = encode_receipt_header(r)
+    {
+        return req.header("X-Dukkan-Receipt", encoded);
+    }
+    req
+}
+
+struct SleepLockGuard;
+
+impl SleepLockGuard {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            unsafe {
+                let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for SleepLockGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            unsafe {
+                let _ = SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
+}
 
 pub const MANIFEST_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/manifest-signing.pub");
 pub const DEFAULT_CHUNK_SIZE: u64 = 8 * 1024 * 1024; // 8 MB
@@ -467,11 +531,12 @@ pub fn parse_and_verify_manifest(raw_json: &str, public_key: &[u8; 32]) -> Resul
 
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 
-pub async fn fetch_verified_manifest_with_timeout(
+pub async fn fetch_verified_manifest_with_receipt(
     client: &Client,
     manifest_url: &str,
     public_key: &[u8; 32],
     timeout: Duration,
+    receipt: Option<&ActivationReceipt>,
 ) -> Result<GameManifestV2> {
     let parsed = reqwest::Url::parse(manifest_url)
         .with_context(|| format!("Invalid manifest URL: {manifest_url}"))?;
@@ -481,9 +546,14 @@ pub async fn fetch_verified_manifest_with_timeout(
         parsed.scheme() == "https" || is_local,
         "Manifest URL must use HTTPS: {manifest_url}"
     );
-    let resp = client
-        .get(manifest_url)
-        .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+    let req = attach_receipt_header(
+        client
+            .get(manifest_url)
+            .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}")),
+        manifest_url,
+        receipt,
+    );
+    let resp = req
         .timeout(timeout)
         .send()
         .await
@@ -511,6 +581,15 @@ pub async fn fetch_verified_manifest_with_timeout(
     }
     let body = String::from_utf8(raw).context("Manifest response is not valid UTF-8")?;
     parse_and_verify_manifest(&body, public_key)
+}
+
+pub async fn fetch_verified_manifest_with_timeout(
+    client: &Client,
+    manifest_url: &str,
+    public_key: &[u8; 32],
+    timeout: Duration,
+) -> Result<GameManifestV2> {
+    fetch_verified_manifest_with_receipt(client, manifest_url, public_key, timeout, None).await
 }
 
 pub async fn fetch_verified_manifest(
@@ -810,21 +889,23 @@ async fn ensure_space_for_chunk(
     }
 }
 
-async fn probe_host_alive(client: &Client, url: &str) -> bool {
-    let res = client
-        .head(url)
+async fn probe_host_alive(client: &Client, url: &str, receipt: Option<&ActivationReceipt>) -> bool {
+    let head_req = attach_receipt_header(client.head(url), url, receipt);
+    let res = head_req
         .timeout(Duration::from_secs(5))
         .send()
         .await;
     match res {
         Ok(r) if r.status().is_success() || r.status().as_u16() == 206 => true,
-        Ok(r) if r.status().as_u16() == 405 => client
-            .get(url)
-            .header("Range", "bytes=0-0")
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .is_ok_and(|g| g.status().is_success() || g.status().as_u16() == 206),
+        Ok(r) if r.status().as_u16() == 405 => attach_receipt_header(
+            client.get(url).header("Range", "bytes=0-0"),
+            url,
+            receipt,
+        )
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .is_ok_and(|g| g.status().is_success() || g.status().as_u16() == 206),
         _ => false,
     }
 }
@@ -924,7 +1005,7 @@ where
                 _ = crate::wait_for_cancel(cancel_flag) => {
                     return Err(ChunkTransferError::Aborted);
                 }
-                ok = probe_host_alive(client, &mirror.url) => ok,
+                ok = probe_host_alive(client, &mirror.url, cfg.activation_receipt.as_ref()) => ok,
             };
             if alive {
                 let mut guard = shared.lock().await;
@@ -958,19 +1039,20 @@ where
 
             let req_start = chunk_start + chunk_offset;
             let req_end_incl = chunk_end_excl - 1;
+            let chunk_req = attach_receipt_header(
+                client
+                    .get(&mirror.url)
+                    .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
+                    .header("Range", format!("bytes={req_start}-{req_end_incl}")),
+                &mirror.url,
+                cfg.activation_receipt.as_ref(),
+            );
             let resp_res = tokio::select! {
                 biased;
                 _ = crate::wait_for_cancel(cancel_flag) => {
                     return Err(ChunkTransferError::Aborted);
                 }
-                res = tokio::time::timeout(
-                    cfg.request_timeout,
-                    client
-                        .get(&mirror.url)
-                        .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
-                        .header("Range", format!("bytes={req_start}-{req_end_incl}"))
-                        .send(),
-                ) => res,
+                res = tokio::time::timeout(cfg.request_timeout, chunk_req.send()) => res,
             };
 
             let resp = match resp_res {
@@ -1561,10 +1643,13 @@ where
     let selected_paths: BTreeSet<String> = selected_files.iter().map(|f| f.path.clone()).collect();
     let selected_total_bytes: u64 = selected_files.iter().map(|f| f.size).sum();
 
-    // D4 pre-flight step (1): disk space gate with 10% headroom, selected-mode aware
+    // Keep system awake while active game download is running; RAII drops back to normal sleep.
+    let _sleep_guard = SleepLockGuard::acquire();
+
+    // D4 pre-flight step (1): disk space gate capped at +12 GiB headroom, selected-mode aware
     let already_committed = journal_committed_bytes_selected(&journal, &selected_paths)
         .max(estimate_committed_bytes_selected(manifest, target_dir, &selected_paths));
-    let required_with_headroom = selected_total_bytes.saturating_add(selected_total_bytes.div_ceil(10));
+    let required_with_headroom = required_space_with_headroom(selected_total_bytes);
     let remaining_needed = required_with_headroom.saturating_sub(already_committed);
     let avail = cfg.space_provider.available_bytes(target_dir).unwrap_or(0);
     if avail < remaining_needed {
@@ -1930,6 +2015,7 @@ where
         fs::create_dir_all(target_dir)?;
     }
 
+    let _sleep_guard = if refetch_missing { Some(SleepLockGuard::acquire()) } else { None };
     // Read-only verification must never create/modify files in target_dir or double-hash via journal init.
     let mut journal = if refetch_missing {
         Some(load_or_init_journal(manifest, target_dir, cfg.chunk_size)?)
@@ -2355,10 +2441,7 @@ where
     }
     let avail = cfg.space_provider.available_bytes(target_dir).unwrap_or(0);
     let already = estimate_committed_bytes(&manifest, target_dir);
-    let req = manifest
-        .total_bytes
-        .saturating_add(manifest.total_bytes.div_ceil(10))
-        .saturating_sub(already);
+    let req = required_space_with_headroom(manifest.total_bytes).saturating_sub(already);
     if avail < req {
         let deficit_gb = format_gb(req.saturating_sub(avail)).max(0.01);
         return Ok(VerifyRepairReport {
@@ -2758,5 +2841,121 @@ mod tests {
         assert!(resume_rep.ok);
         assert_eq!(resume_rep.verified_ok, 1);
         assert_eq!(resume_rep.bytes_transferred, 0);
+    }
+
+    #[tokio::test]
+    async fn attaches_x_dukkan_receipt_header_only_to_trusted_cdn_hosts() {
+        use std::sync::{Arc, Mutex};
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(should_attach_receipt_url("https://cdn.dukkangames.com/data/2026.12.14/a.bin"));
+        assert!(!should_attach_receipt_url("https://archive.org/download/file.bin"));
+
+        struct TestFs;
+        impl FilesystemChecker for TestFs {
+            fn filesystem_name(&self, _path: &Path) -> Result<String> {
+                Ok("NTFS".to_owned())
+            }
+        }
+        struct TestSpace;
+        impl DiskSpaceProvider for TestSpace {
+            fn available_bytes(&self, _path: &Path) -> Result<u64> {
+                Ok(100_000_000)
+            }
+        }
+
+        let payload = b"cdn-gated-payload".to_vec();
+        let mut h = Sha256::new();
+        h.update(&payload);
+        let sha = hex::encode(h.finalize());
+
+        let seen_header = Arc::new(Mutex::new(None::<String>));
+        let seen_clone = Arc::clone(&seen_header);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let p_srv = payload.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let p = p_srv.clone();
+                let seen = Arc::clone(&seen_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    for line in req.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("x-dukkan-receipt")
+                        {
+                            *seen.lock().unwrap() = Some(v.trim().to_owned());
+                        }
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                        p.len() - 1,
+                        p.len(),
+                        p.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(&p).await;
+                });
+            }
+        });
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_raw: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        let files = vec![ManifestFile {
+            path: "bin/gated.bin".to_owned(),
+            size: payload.len() as u64,
+            sha256: sha,
+            critical: true,
+            mirrors: vec![ManifestMirror {
+                url: format!("http://127.0.0.1:{port}/gated.bin"),
+                priority: 1,
+            }],
+        }];
+        let roots_hash = compute_roots_hash(&files).unwrap();
+        let mut manifest = GameManifestV2 {
+            schema_version: 2,
+            game_id: "dukkan-game-data".to_owned(),
+            data_version: "2026.12.14".to_owned(),
+            total_bytes: payload.len() as u64,
+            min_client_version: "1.0.0".to_owned(),
+            files,
+            roots_hash,
+            signature: String::new(),
+        };
+        let sp = build_manifest_signing_payload(&manifest).unwrap();
+        manifest.signature = hex::encode(kp.sign(sp.as_bytes()).as_ref());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = DownloaderConfig {
+            current_client_version: "2.3.0".to_owned(),
+            activation_receipt: Some(ActivationReceipt {
+                version: Some(1),
+                code_prefix: "DKN-ABCD".to_owned(),
+                machine_hash: "a".repeat(64),
+                activated_at: "2026-12-14T00:00:00Z".to_owned(),
+                issued_at: Some("2026-12-14T00:01:00Z".to_owned()),
+                signature: "hmac".to_owned(),
+                ed25519_sig: Some("01".repeat(64)),
+            }),
+            fs_checker: Arc::new(TestFs),
+            space_provider: Arc::new(TestSpace),
+            ..DownloaderConfig::default()
+        };
+
+        let out = download_game_data(&Client::new(), &manifest, &pub_raw, tmp.path(), DownloadMode::Full, &cfg, None, |_| {})
+            .await
+            .unwrap();
+        srv.abort();
+        assert_eq!(out.status, "completed");
+        let sent_hdr = seen_header.lock().unwrap().clone().expect("X-Dukkan-Receipt header must be sent");
+        assert!(!sent_hdr.is_empty());
     }
 }

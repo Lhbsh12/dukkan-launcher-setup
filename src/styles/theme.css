@@ -572,11 +572,39 @@ body {
   text-decoration: underline;
 }
 
-/* Step 3 Checks & Clickable Drive Grid */
+/* Step 2 Hardware Checks & Clickable Drive Grid */
+#step-2 {
+  gap: 9px;
+}
+
+.head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.step3-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-buy-step3 {
+  border-color: rgba(56, 229, 157, 0.45);
+  color: #a7f3d0;
+}
+
+.btn-buy-step3:hover:not(:disabled) {
+  border-color: #34d399;
+  background: rgba(16, 185, 129, 0.16);
+  color: #ffffff;
+}
+
 .checks-strip {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px 8px;
+  gap: 5px 8px;
 }
 
 .check-pill {
@@ -584,11 +612,11 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 5px 9px;
-  border-radius: 9px;
+  padding: 4px 8px;
+  border-radius: 8px;
   background: var(--glass);
   border: 1px solid var(--border);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
 }
 
@@ -634,8 +662,8 @@ body {
 .drive-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  max-height: 128px;
+  gap: 7px;
+  max-height: 104px;
   overflow-y: auto;
 }
 

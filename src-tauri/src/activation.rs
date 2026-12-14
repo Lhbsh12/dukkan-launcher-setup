@@ -28,6 +28,29 @@ pub struct ActivationReceipt {
     pub activated_at: String,
     pub issued_at: Option<String>,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_sig: Option<String>,
+}
+
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(triple >> 18) & 0x3f] as char);
+        out.push(TABLE[(triple >> 12) & 0x3f] as char);
+        out.push(if chunk.len() > 1 { TABLE[(triple >> 6) & 0x3f] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[triple & 0x3f] as char } else { '=' });
+    }
+    out
+}
+
+pub fn encode_receipt_header(receipt: &ActivationReceipt) -> Result<String> {
+    let raw = serde_json::to_vec(receipt)?;
+    Ok(encode_base64(&raw))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -158,6 +181,19 @@ pub fn default_activation_cache_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir);
     base.join("DukkanGames").join("Setup").join("activation.json")
+}
+
+pub fn default_port_receipt_path() -> PathBuf {
+    crate::installer::default_port_config_path()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("activation-receipt.json")
+}
+
+pub fn sync_receipt_to_port_cache(receipt: &ActivationReceipt) -> Result<()> {
+    let mut encoded = serde_json::to_vec_pretty(receipt)?;
+    encoded.push(b'\n');
+    atomic_write_bytes(&default_port_receipt_path(), &encoded)
 }
 
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -305,6 +341,7 @@ pub async fn activate_code_with_api(
                 if let Ok(encoded) = serde_json::to_vec_pretty(&cached) {
                     let _ = atomic_write_bytes(cache_path, &encoded);
                 }
+                let _ = sync_receipt_to_port_cache(&ok_body.receipt);
                 let retry = ok_body.retry;
                 return ActivationResult {
                     ok: true,
@@ -467,5 +504,17 @@ mod tests {
         assert!(url.starts_with("https://wa.me/962776473265?text="));
         assert!(url.contains("DKN-ABCD"));
         assert!(!url.contains("2345"));
+    }
+
+    #[test]
+    fn receipt_preserves_ed25519_sig_and_encodes_base64_header() {
+        let json_str = r#"{"version":1,"codePrefix":"DKN-ABCD","machineHash":"aaaa","activatedAt":"2026-12-14T00:00:00Z","issuedAt":"2026-12-14T00:01:00Z","signature":"hmac","ed25519Sig":"deadbeef"}"#;
+        let parsed: ActivationReceipt = serde_json::from_str(json_str).unwrap();
+        assert_eq!(parsed.ed25519_sig.as_deref(), Some("deadbeef"));
+        let b64 = encode_receipt_header(&parsed).unwrap();
+        assert!(b64.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')));
+        assert_eq!(encode_base64(b"hi"), "aGk=");
+        assert_eq!(encode_base64(b"hey"), "aGV5");
+        assert_eq!(encode_base64(b"h"), "aA==");
     }
 }

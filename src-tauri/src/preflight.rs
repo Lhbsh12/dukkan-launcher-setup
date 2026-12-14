@@ -9,6 +9,9 @@ use reqwest::Client;
 use serde::Serialize;
 
 pub const VC_REDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
+pub const NVIDIA_DRIVER_DOWNLOAD_URL: &str = "https://www.nvidia.com/en-us/geforce/drivers/";
+pub const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
+pub const MAX_DISK_HEADROOM_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12 GiB cap
 const MAX_VCPP_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 pub trait FilesystemChecker: Send + Sync {
@@ -506,7 +509,7 @@ pub struct PreflightReport {
 }
 
 pub fn required_space_with_headroom(total_bytes: u64) -> u64 {
-    total_bytes.saturating_add(total_bytes.div_ceil(10))
+    total_bytes.saturating_add(total_bytes.div_ceil(10).min(MAX_DISK_HEADROOM_BYTES))
 }
 
 pub fn remaining_space_needed(total_bytes: u64, already_on_disk_bytes: u64) -> u64 {
@@ -719,8 +722,8 @@ pub fn validate_target_drive_media(kind: DriveMediaKind, any_ssd_present: bool) 
                     level: "red".to_owned(),
                     title_en: "No SSD drive detected on this PC".to_owned(),
                     title_ar: "لم يتم اكتشاف قرص SSD على جهازك".to_owned(),
-                    detail_en: "GTA VI requires an internal SSD with 210+ GB free space. HDDs are not supported.".to_owned(),
-                    detail_ar: "تتطلب GTA VI قرص SSD داخلي بمساحة 210+ غيغابايت حرة. الأقراص التقليدية HDD غير مدعومة.".to_owned(),
+                    detail_en: "GTA VI requires an internal SSD with 230+ GB free space. HDDs are not supported.".to_owned(),
+                    detail_ar: "تتطلب GTA VI قرص SSD داخلي بمساحة 230+ غيغابايت حرة. الأقراص التقليدية HDD غير مدعومة.".to_owned(),
                     action_url: None,
                     action_label_en: None,
                     action_label_ar: None,
@@ -1157,123 +1160,303 @@ fn detect_os_and_vcpp() -> (CheckItem, String, CheckItem) {
     )
 }
 
+#[derive(Clone, Debug)]
+pub struct HardwareFacts {
+    pub gpu_name: Option<String>,
+    pub gpu_vendor: u32,
+    pub is_nvidia: bool,
+    pub is_rtx: bool,
+    pub nvidia_driver: Option<(u32, u32)>,
+    pub has_avx2: bool,
+    pub ram_gb: f64,
+}
+
+pub trait HardwareProvider: Send + Sync {
+    fn collect_hardware(&self) -> HardwareFacts;
+}
+
+/// Extracts NVIDIA's user-mode driver version (`572.16`) from DXGI `a.b.c.d`.
+pub fn nvidia_driver_from_umd(umd: u64) -> (u32, u32) {
+    let c = ((umd >> 16) & 0xffff) as u32;
+    let d = (umd & 0xffff) as u32;
+    let joined = (c % 10) * 10000 + d;
+    (joined / 100, joined % 100)
+}
+
 #[cfg(windows)]
-fn detect_gpu_check() -> (CheckItem, String) {
-    use windows::{
-        Win32::Graphics::Dxgi::{
-            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
-        },
-        core::Interface,
-    };
+impl HardwareProvider for OsSystemProvider {
+    fn collect_hardware(&self) -> HardwareFacts {
+        use windows::{
+            Win32::Graphics::Dxgi::{
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
+            },
+            Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            core::Interface,
+        };
 
-    let desc_opt = unsafe {
-        CreateDXGIFactory1::<IDXGIFactory1>().ok().and_then(|factory| {
-            let preferred = factory.cast::<IDXGIFactory6>().ok();
-            (0..)
-                .map_while(|index| {
-                    preferred
-                        .as_ref()
-                        .map_or_else(
-                            || factory.EnumAdapters1(index),
-                            |f6| {
-                                f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                                    index,
-                                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                                )
-                            },
-                        )
-                        .ok()
-                })
-                .filter_map(|a| a.GetDesc1().ok())
-                .find(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-        })
-    };
+        let mut facts = HardwareFacts {
+            gpu_name: None,
+            gpu_vendor: 0,
+            is_nvidia: false,
+            is_rtx: false,
+            nvidia_driver: None,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            has_avx2: std::is_x86_feature_detected!("avx2"),
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            has_avx2: true,
+            ram_gb: 0.0,
+        };
 
-    if let Some(desc) = desc_opt {
-        let gpu_name = String::from_utf16_lossy(&desc.Description)
-            .trim_end_matches('\0')
-            .trim()
-            .to_owned();
-        let lower = gpu_name.to_ascii_lowercase();
-        let is_nvidia = lower.contains("rtx") || lower.contains("gtx") || lower.contains("nvidia") || desc.VendorId == 0x10DE;
-        let is_rtx = lower.contains("rtx");
-        if is_rtx {
-            let item = CheckItem {
-                id: "gpu".to_owned(),
-                level: "green".to_owned(),
-                title_en: format!("Graphics Card: {gpu_name}"),
-                title_ar: format!("كرت الشاشة: {gpu_name}"),
-                detail_en: "Compatible NVIDIA RTX graphics card detected.".to_owned(),
-                detail_ar: "كرت الشاشة على جهازك متوافق وجاهز (NVIDIA RTX).".to_owned(),
-                action_url: None,
-                action_label_en: None,
-                action_label_ar: None,
-                action_kind: None,
+        unsafe {
+            let mut memory = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
             };
-            return (item, gpu_name);
+            if GlobalMemoryStatusEx(&mut memory).is_ok() {
+                facts.ram_gb = memory.ullTotalPhys as f64 / (1u64 << 30) as f64;
+            }
+
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
+                if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
+                    let mut i = 0;
+                    while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                        i,
+                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                    ) {
+                        adapters.push(a);
+                        i += 1;
+                    }
+                } else {
+                    let mut i = 0;
+                    while let Ok(a) = factory.EnumAdapters1(i) {
+                        adapters.push(a);
+                        i += 1;
+                    }
+                }
+                let hardware: Vec<_> = adapters
+                    .into_iter()
+                    .filter_map(|a| a.GetDesc1().ok().map(|d| (a, d)))
+                    .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+                    .filter(|(_, d)| {
+                        d.DedicatedVideoMemory > 0 || matches!(d.VendorId, 0x10de | 0x1002 | 0x8086)
+                    })
+                    .collect();
+
+                // Prefer discrete NVIDIA RTX card if present on multi-GPU / Optimus systems.
+                let chosen = hardware
+                    .iter()
+                    .find(|(_, d)| {
+                        let name = String::from_utf16_lossy(&d.Description).to_ascii_lowercase();
+                        d.VendorId == 0x10de && name.contains("rtx")
+                    })
+                    .or_else(|| hardware.iter().find(|(_, d)| d.VendorId == 0x10de))
+                    .or_else(|| hardware.first());
+
+                if let Some((adapter, desc)) = chosen {
+                    let gpu_name = String::from_utf16_lossy(&desc.Description)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_owned();
+                    let lower = gpu_name.to_ascii_lowercase();
+                    facts.gpu_vendor = desc.VendorId;
+                    facts.is_nvidia = desc.VendorId == 0x10de || lower.contains("nvidia") || lower.contains("rtx") || lower.contains("gtx");
+                    facts.is_rtx = lower.contains("rtx");
+                    if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
+                        && desc.VendorId == 0x10de
+                    {
+                        facts.nvidia_driver = Some(nvidia_driver_from_umd(umd as u64));
+                    }
+                    facts.gpu_name = Some(gpu_name);
+                }
+            }
         }
-        let item = CheckItem {
-            id: "gpu".to_owned(),
-            level: "yellow".to_owned(),
-            title_en: format!("Graphics Card: {gpu_name}"),
-            title_ar: format!("كرت الشاشة: {gpu_name}"),
-            detail_en: if is_nvidia {
-                "NVIDIA GPU detected — an RTX series card is recommended for best performance, or adjust presets if needed.".to_owned()
-            } else {
-                "NVIDIA RTX is recommended for best performance with DukkanGames Port, but you can still continue.".to_owned()
-            },
-            detail_ar: if is_nvidia {
-                "تم اكتشاف كرت NVIDIA — يُفضّل كرت من فئة RTX لأفضل أداء، ويمكنك المتابعة بشكل طبيعي.".to_owned()
-            } else {
-                "يُفضّل كرت شاشة NVIDIA RTX لأفضل أداء مع دكّان الألعاب بورت، ويمكنك المتابعة بشكل طبيعي.".to_owned()
-            },
-            action_url: None,
-            action_label_en: None,
-            action_label_ar: None,
-            action_kind: None,
-        };
-        (item, gpu_name)
-    } else {
-        let item = CheckItem {
-            id: "gpu".to_owned(),
-            level: "yellow".to_owned(),
-            title_en: "Graphics card driver check".to_owned(),
-            title_ar: "فحص تعريف كرت الشاشة".to_owned(),
-            detail_en: "Make sure your graphics driver is up to date. You can still continue.".to_owned(),
-            detail_ar: "تأكد من تحديث تعريف كرت الشاشة. يمكنك المتابعة الآن.".to_owned(),
-            action_url: None,
-            action_label_en: None,
-            action_label_ar: None,
-            action_kind: None,
-        };
-        (item, "Unknown GPU".to_owned())
+        facts
     }
 }
 
 #[cfg(not(windows))]
-fn detect_gpu_check() -> (CheckItem, String) {
-    (
+impl HardwareProvider for OsSystemProvider {
+    fn collect_hardware(&self) -> HardwareFacts {
+        HardwareFacts {
+            gpu_name: None,
+            gpu_vendor: 0,
+            is_nvidia: false,
+            is_rtx: false,
+            nvidia_driver: None,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            has_avx2: std::is_x86_feature_detected!("avx2"),
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            has_avx2: true,
+            ram_gb: 0.0,
+        }
+    }
+}
+
+pub fn evaluate_hardware_checks(facts: &HardwareFacts) -> (CheckItem, Option<CheckItem>, CheckItem, CheckItem, String) {
+    let gpu_display = facts.gpu_name.clone().unwrap_or_else(|| "Unknown GPU".to_owned());
+    let gpu_check = if facts.is_rtx {
         CheckItem {
             id: "gpu".to_owned(),
-            level: "yellow".to_owned(),
-            title_en: "GPU check unavailable".to_owned(),
-            title_ar: "فحص البطاقة غير متاح".to_owned(),
-            detail_en: "Non-blocking warning.".to_owned(),
-            detail_ar: "تحذير غير مانع.".to_owned(),
+            level: "green".to_owned(),
+            title_en: format!("GPU: {gpu_display}"),
+            title_ar: format!("كرت الشاشة: {gpu_display}"),
+            detail_en: "Compatible NVIDIA RTX graphics card detected.".to_owned(),
+            detail_ar: "كرت الشاشة متوافق وجاهز (NVIDIA RTX).".to_owned(),
             action_url: None,
             action_label_en: None,
             action_label_ar: None,
             action_kind: None,
-        },
-        "Unknown GPU".to_owned(),
-    )
+        }
+    } else {
+        CheckItem {
+            id: "gpu".to_owned(),
+            level: "red".to_owned(),
+            title_en: format!("Unsupported GPU: {gpu_display}"),
+            title_ar: format!("كرت غير مدعوم: {gpu_display}"),
+            detail_en: if facts.is_nvidia {
+                "NVIDIA GTX and non-RTX cards are not supported. GTA VI requires an NVIDIA GeForce RTX 20, 30, 40, or 50 series card."
+                    .to_owned()
+            } else {
+                "GTA VI requires an NVIDIA GeForce RTX 20, 30, 40, or 50 graphics card (AMD Radeon & Intel GPUs are not supported)."
+                    .to_owned()
+            },
+            detail_ar: if facts.is_nvidia {
+                "كروت GTX غير مدعومة — لعبة GTA VI تتطلب كرت NVIDIA GeForce RTX (فئة 20 / 30 / 40 / 50).".to_owned()
+            } else {
+                "لعبة GTA VI تتطلب كرت NVIDIA GeForce RTX (فئة 20 / 30 / 40 / 50). كروت AMD و Intel غير مدعومة حالياً.".to_owned()
+            },
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    };
+
+    let driver_check = if facts.is_rtx {
+        match facts.nvidia_driver {
+            Some((maj, min)) if (maj, min) >= MIN_NVIDIA_DRIVER => Some(CheckItem {
+                id: "driver".to_owned(),
+                level: "green".to_owned(),
+                title_en: format!("NVIDIA Driver: {maj}.{min:02}"),
+                title_ar: format!("تعريف NVIDIA: {maj}.{min:02}"),
+                detail_en: "Driver meets 572.16+ requirement.".to_owned(),
+                detail_ar: "التعريف محدّث ومطابق لشرط 572.16+.".to_owned(),
+                action_url: None,
+                action_label_en: None,
+                action_label_ar: None,
+                action_kind: None,
+            }),
+            Some((maj, min)) => Some(CheckItem {
+                id: "driver".to_owned(),
+                level: "red".to_owned(),
+                title_en: format!("Driver Update Required ({maj}.{min:02} < 572.16)"),
+                title_ar: format!("يلزم تحديث التعريف ({maj}.{min:02} < 572.16)"),
+                detail_en: format!(
+                    "Your NVIDIA driver ({maj}.{min:02}) is below 572.16. Update to the latest NVIDIA Game Ready Driver, then click Re-Check PC."
+                ),
+                detail_ar: format!(
+                    "تعريف كرت الشاشة لديك ({maj}.{min:02}) أقدم من 572.16 المطلوب. حمّل أحدث تعريف من NVIDIA وثبّته ثم اضغط «إعادة الفحص»."
+                ),
+                action_url: Some(NVIDIA_DRIVER_DOWNLOAD_URL.to_owned()),
+                action_label_en: Some("Download NVIDIA Driver".to_owned()),
+                action_label_ar: Some("تحميل تعريف NVIDIA".to_owned()),
+                action_kind: Some("open_driver".to_owned()),
+            }),
+            None => Some(CheckItem {
+                id: "driver".to_owned(),
+                level: "yellow".to_owned(),
+                title_en: "NVIDIA Driver: verify 572.16+".to_owned(),
+                title_ar: "تعريف NVIDIA: تأكد أنه 572.16+".to_owned(),
+                detail_en: "Could not read driver version — make sure NVIDIA Game Ready Driver 572.16+ is installed.".to_owned(),
+                detail_ar: "تعذر قراءة رقم التعريف — تأكد من تثبيت تعريف NVIDIA 572.16+ لتجنب أي أعطال.".to_owned(),
+                action_url: Some(NVIDIA_DRIVER_DOWNLOAD_URL.to_owned()),
+                action_label_en: Some("Download NVIDIA Driver".to_owned()),
+                action_label_ar: Some("تحميل تعريف NVIDIA".to_owned()),
+                action_kind: Some("open_driver".to_owned()),
+            }),
+        }
+    } else {
+        None
+    };
+
+    let cpu_check = if facts.has_avx2 {
+        CheckItem {
+            id: "cpu".to_owned(),
+            level: "green".to_owned(),
+            title_en: "Processor: AVX2 Ready".to_owned(),
+            title_ar: "المعالج: يدعم AVX2".to_owned(),
+            detail_en: "CPU supports required x86-64 AVX2 instructions.".to_owned(),
+            detail_ar: "المعالج يدعم تعليمات AVX2 المطلوبة.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    } else {
+        CheckItem {
+            id: "cpu".to_owned(),
+            level: "red".to_owned(),
+            title_en: "Unsupported CPU: AVX2 Required".to_owned(),
+            title_ar: "المعالج غير مدعوم: يتطلب AVX2".to_owned(),
+            detail_en: "Your processor does not support x86-64 AVX2 instructions required by GTA VI.".to_owned(),
+            detail_ar: "معالج جهازك لا يدعم تعليمات AVX2 الأساسية المطلوبة لتشغيل اللعبة.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    };
+
+    let ram_check = if facts.ram_gb <= 0.0 {
+        CheckItem {
+            id: "ram".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: "RAM: check unconfirmed (16 GB+ recommended)".to_owned(),
+            title_ar: "الرام: تعذر الفحص (يُفضّل 16+ غيغابايت)".to_owned(),
+            detail_en: "16 GB+ system RAM is recommended.".to_owned(),
+            detail_ar: "يُفضّل وجود 16 غيغابايت رام فأكثر لأفضل أداء.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    } else if facts.ram_gb < 15.0 {
+        CheckItem {
+            id: "ram".to_owned(),
+            level: "yellow".to_owned(),
+            title_en: format!("RAM: {:.0} GB (16 GB+ recommended)", facts.ram_gb),
+            title_ar: format!("الرام: {:.0} غيغابايت (يُفضّل 16+)", facts.ram_gb),
+            detail_en: "Less than 16 GB RAM detected — keep Windows Pagefile System Managed and close heavy apps before playing.".to_owned(),
+            detail_ar: "الذاكرة أقل من 16 غيغابايت — يُفضّل إبقاء Pagefile تلقائياً وإغلاق البرامج الأخرى أثناء اللعب.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    } else {
+        CheckItem {
+            id: "ram".to_owned(),
+            level: "green".to_owned(),
+            title_en: format!("RAM: {:.0} GB Ready", facts.ram_gb),
+            title_ar: format!("الرام: {:.0} غيغابايت كافية", facts.ram_gb),
+            detail_en: "System memory meets 16 GB+ requirement.".to_owned(),
+            detail_ar: "ذاكرة الرام مطابقة لمتطلبات التشغيل.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        }
+    };
+
+    (gpu_check, driver_check, cpu_check, ram_check, gpu_display)
 }
 
 pub fn collect_os_gpu_summary() -> (String, String) {
     let (_, os_summary, _) = detect_os_and_vcpp();
-    let (_, gpu_summary) = detect_gpu_check();
-    (os_summary, gpu_summary)
+    let hw = OsSystemProvider.collect_hardware();
+    (os_summary, hw.gpu_name.unwrap_or_else(|| "Unknown GPU".to_owned()))
 }
 
 pub async fn probe_mirrors(client: &Client, probe_urls: &[String]) -> Vec<MirrorProbeResult> {
@@ -1335,7 +1518,7 @@ pub async fn probe_mirrors(client: &Client, probe_urls: &[String]) -> Vec<Mirror
     join_all(futures).await
 }
 
-pub async fn run_preflight_checks(
+pub async fn run_preflight_checks_with_hardware(
     client: &Client,
     target_dir: &Path,
     total_manifest_bytes: u64,
@@ -1344,9 +1527,11 @@ pub async fn run_preflight_checks(
     fs_checker: &dyn FilesystemChecker,
     space_provider: &dyn DiskSpaceProvider,
     media_provider: &dyn DriveMediaProvider,
+    hw_provider: &dyn HardwareProvider,
 ) -> PreflightReport {
     let (os_check, os_summary, vcpp_check) = detect_os_and_vcpp();
-    let (gpu_check, gpu_summary) = detect_gpu_check();
+    let hw_facts = hw_provider.collect_hardware();
+    let (gpu_check, driver_check, cpu_check, ram_check, gpu_summary) = evaluate_hardware_checks(&hw_facts);
 
     let drive_media_check = validate_target_drive_media(
         media_provider.drive_media_kind(target_dir),
@@ -1412,9 +1597,18 @@ pub async fn run_preflight_checks(
     };
 
     let os_ok = os_check.level != "red";
+    let gpu_ok = gpu_check.level != "red";
+    let driver_ok = driver_check.as_ref().is_none_or(|c| c.level != "red");
+    let cpu_ok = cpu_check.level != "red";
     let fs_ok = fs_check.level != "red";
     let media_ok = drive_media_check.level != "red";
-    let can_proceed = os_ok && fs_ok && space_ok && media_ok;
+    let can_proceed = os_ok && gpu_ok && driver_ok && cpu_ok && fs_ok && space_ok && media_ok;
+
+    let mut checks = vec![os_check, gpu_check];
+    if let Some(drv) = driver_check {
+        checks.push(drv);
+    }
+    checks.extend([cpu_check, ram_check, vcpp_check, drive_media_check, fs_check, disk_check, mirror_check]);
 
     PreflightReport {
         can_proceed,
@@ -1424,9 +1618,33 @@ pub async fn run_preflight_checks(
         available_bytes,
         required_bytes,
         remaining_needed_bytes,
-        checks: vec![os_check, gpu_check, vcpp_check, drive_media_check, fs_check, disk_check, mirror_check],
+        checks,
         mirrors,
     }
+}
+
+pub async fn run_preflight_checks(
+    client: &Client,
+    target_dir: &Path,
+    total_manifest_bytes: u64,
+    already_on_disk_bytes: u64,
+    mirror_probe_urls: &[String],
+    fs_checker: &dyn FilesystemChecker,
+    space_provider: &dyn DiskSpaceProvider,
+    media_provider: &dyn DriveMediaProvider,
+) -> PreflightReport {
+    run_preflight_checks_with_hardware(
+        client,
+        target_dir,
+        total_manifest_bytes,
+        already_on_disk_bytes,
+        mirror_probe_urls,
+        fs_checker,
+        space_provider,
+        media_provider,
+        &OsSystemProvider,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1457,6 +1675,26 @@ mod tests {
         }
     }
 
+    struct MockHardware(HardwareFacts);
+    impl MockHardware {
+        fn rtx_ready() -> Self {
+            Self(HardwareFacts {
+                gpu_name: Some("NVIDIA GeForce RTX 4070".to_owned()),
+                gpu_vendor: 0x10de,
+                is_nvidia: true,
+                is_rtx: true,
+                nvidia_driver: Some((576, 28)),
+                has_avx2: true,
+                ram_gb: 32.0,
+            })
+        }
+    }
+    impl HardwareProvider for MockHardware {
+        fn collect_hardware(&self) -> HardwareFacts {
+            self.0.clone()
+        }
+    }
+
     #[test]
     fn fat32_is_rejected_with_bilingual_4gb_message() {
         let item = validate_target_filesystem("FAT32");
@@ -1467,7 +1705,11 @@ mod tests {
     }
 
     #[test]
-    fn disk_gate_accounts_for_ten_percent_headroom_and_journal_bytes() {
+    fn disk_gate_caps_headroom_at_twelve_gib_and_accounts_for_journal_bytes() {
+        // 209 GiB manifest gets +12 GiB headroom (not +10% = ~20.9 GiB)
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(required_space_with_headroom(209 * gib), (209 + 12) * gib);
+
         // total = 1000 -> required = 1100
         let (ok_fail, item_fail) = evaluate_disk_gate(1050, 1000, 0);
         assert!(!ok_fail);
@@ -1492,7 +1734,7 @@ mod tests {
     #[tokio::test]
     async fn preflight_blocks_fat32_and_insufficient_disk_cleanly() {
         let client = Client::new();
-        let rep = run_preflight_checks(
+        let rep = run_preflight_checks_with_hardware(
             &client,
             Path::new("D:\\Games"),
             10_000_000_000,
@@ -1501,6 +1743,7 @@ mod tests {
             &MockFs("FAT32"),
             &MockSpace(1_000_000_000),
             &MockMedia(DriveMediaKind::Ssd, true),
+            &MockHardware::rtx_ready(),
         )
         .await;
         assert!(!rep.can_proceed);
@@ -1512,7 +1755,7 @@ mod tests {
     #[tokio::test]
     async fn preflight_blocks_hdd_and_flags_no_ssd() {
         let client = Client::new();
-        let hdd_rep = run_preflight_checks(
+        let hdd_rep = run_preflight_checks_with_hardware(
             &client,
             Path::new("E:\\GTA 6\\Game Files"),
             10_000_000_000,
@@ -1521,6 +1764,7 @@ mod tests {
             &MockFs("NTFS"),
             &MockSpace(500_000_000_000),
             &MockMedia(DriveMediaKind::Hdd, true),
+            &MockHardware::rtx_ready(),
         )
         .await;
         assert!(!hdd_rep.can_proceed);
@@ -1528,7 +1772,7 @@ mod tests {
         assert_eq!(hdd_item.level, "red");
         assert!(hdd_item.detail_en.contains("SSD"));
 
-        let no_ssd_rep = run_preflight_checks(
+        let no_ssd_rep = run_preflight_checks_with_hardware(
             &client,
             Path::new("E:\\GTA 6\\Game Files"),
             10_000_000_000,
@@ -1537,12 +1781,13 @@ mod tests {
             &MockFs("NTFS"),
             &MockSpace(500_000_000_000),
             &MockMedia(DriveMediaKind::Unknown, false),
+            &MockHardware::rtx_ready(),
         )
         .await;
         assert!(!no_ssd_rep.can_proceed);
         assert!(no_ssd_rep.checks.iter().any(|c| c.id == "drive_type" && c.level == "red"));
 
-        let ssd_rep = run_preflight_checks(
+        let ssd_rep = run_preflight_checks_with_hardware(
             &client,
             Path::new("G:\\GTA 6\\Game Files"),
             10_000_000_000,
@@ -1551,10 +1796,76 @@ mod tests {
             &MockFs("NTFS"),
             &MockSpace(500_000_000_000),
             &MockMedia(DriveMediaKind::Ssd, true),
+            &MockHardware::rtx_ready(),
         )
         .await;
         assert!(ssd_rep.can_proceed);
         assert!(ssd_rep.checks.iter().any(|c| c.id == "drive_type" && c.level == "green"));
+    }
+
+    #[tokio::test]
+    async fn preflight_hardware_gate_blocks_non_rtx_old_driver_no_avx2_and_warns_low_ram() {
+        let client = Client::new();
+
+        // Non-RTX GPU -> red block
+        let non_rtx = MockHardware(HardwareFacts {
+            gpu_name: Some("AMD Radeon RX 7800 XT".to_owned()),
+            gpu_vendor: 0x1002,
+            is_nvidia: false,
+            is_rtx: false,
+            nvidia_driver: None,
+            has_avx2: true,
+            ram_gb: 32.0,
+        });
+        let r_gpu = run_preflight_checks_with_hardware(
+            &client, Path::new("G:\\GTA 6\\Game Files"), 10_000_000_000, 0, &[],
+            &MockFs("NTFS"), &MockSpace(500_000_000_000), &MockMedia(DriveMediaKind::Ssd, true), &non_rtx,
+        ).await;
+        assert!(!r_gpu.can_proceed);
+        assert!(r_gpu.checks.iter().any(|c| c.id == "gpu" && c.level == "red"));
+
+        // Old NVIDIA Driver 566.36 -> red block with actionUrl to NVIDIA
+        let old_drv = MockHardware(HardwareFacts {
+            gpu_name: Some("NVIDIA GeForce RTX 3060".to_owned()),
+            gpu_vendor: 0x10de,
+            is_nvidia: true,
+            is_rtx: true,
+            nvidia_driver: Some((566, 36)),
+            has_avx2: true,
+            ram_gb: 16.0,
+        });
+        let r_drv = run_preflight_checks_with_hardware(
+            &client, Path::new("G:\\GTA 6\\Game Files"), 10_000_000_000, 0, &[],
+            &MockFs("NTFS"), &MockSpace(500_000_000_000), &MockMedia(DriveMediaKind::Ssd, true), &old_drv,
+        ).await;
+        assert!(!r_drv.can_proceed);
+        let drv_item = r_drv.checks.iter().find(|c| c.id == "driver").unwrap();
+        assert_eq!(drv_item.level, "red");
+        assert_eq!(drv_item.action_url.as_deref(), Some(NVIDIA_DRIVER_DOWNLOAD_URL));
+
+        // Missing AVX2 -> red block
+        let no_avx = MockHardware(HardwareFacts {
+            has_avx2: false,
+            ..MockHardware::rtx_ready().0
+        });
+        let r_cpu = run_preflight_checks_with_hardware(
+            &client, Path::new("G:\\GTA 6\\Game Files"), 10_000_000_000, 0, &[],
+            &MockFs("NTFS"), &MockSpace(500_000_000_000), &MockMedia(DriveMediaKind::Ssd, true), &no_avx,
+        ).await;
+        assert!(!r_cpu.can_proceed);
+        assert!(r_cpu.checks.iter().any(|c| c.id == "cpu" && c.level == "red"));
+
+        // 8 GB RAM -> yellow warning, does NOT block can_proceed
+        let low_ram = MockHardware(HardwareFacts {
+            ram_gb: 8.0,
+            ..MockHardware::rtx_ready().0
+        });
+        let r_ram = run_preflight_checks_with_hardware(
+            &client, Path::new("G:\\GTA 6\\Game Files"), 10_000_000_000, 0, &[],
+            &MockFs("NTFS"), &MockSpace(500_000_000_000), &MockMedia(DriveMediaKind::Ssd, true), &low_ram,
+        ).await;
+        assert!(r_ram.can_proceed);
+        assert!(r_ram.checks.iter().any(|c| c.id == "ram" && c.level == "yellow"));
     }
 
     #[cfg(windows)]

@@ -6,14 +6,14 @@ use dukkan_setup::{
     DownloaderRuntimeState, ExistingFolderResult, InitialWizardState, ManifestPreview,
     activation::{
         ActivationReceipt, ActivationResult, DEFAULT_API_BASE, activate_code_with_api,
-        default_activation_cache_path, load_cached_activation,
+        default_activation_cache_path, load_cached_activation, sync_receipt_to_port_cache,
     },
     build_initial_wizard_state, evaluate_existing_folder,
     fingerprint::collect_fingerprint,
     gamedownloader::{
         DownloadMode, DownloadOutcome, DownloaderConfig, MANIFEST_PUBLIC_KEY, VerifyRepairReport,
         download_game_data, estimate_committed_bytes, export_file_checklist,
-        fetch_verified_manifest, fetch_verified_manifest_with_timeout,
+        fetch_verified_manifest, fetch_verified_manifest_with_receipt,
         import_offline_bundle_with_progress, verify_and_repair,
     },
     installer::{
@@ -196,9 +196,10 @@ async fn run_preflight(
     let mut probe_urls = Vec::new();
     let mut update_check_item: Option<CheckItem> = None;
 
+    let cached_receipt = load_current_machine_receipt();
     if let Some(url) = manifest_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(manifest) =
-            fetch_verified_manifest_with_timeout(&state.client, url, MANIFEST_PUBLIC_KEY, Duration::from_secs(4)).await
+            fetch_verified_manifest_with_receipt(&state.client, url, MANIFEST_PUBLIC_KEY, Duration::from_secs(4), cached_receipt.as_ref()).await
         {
             total_bytes = manifest.total_bytes;
             already_bytes = estimate_committed_bytes(&manifest, &target);
@@ -224,14 +225,19 @@ async fn run_preflight(
                     action_kind: None,
                 });
             }
-            for f in &manifest.files {
-                for m in &f.mirrors {
-                    if !probe_urls.contains(&m.url) {
-                        probe_urls.push(m.url.clone());
+            if cached_receipt.is_some() {
+                for f in &manifest.files {
+                    for m in &f.mirrors {
+                        if !probe_urls.contains(&m.url) {
+                            probe_urls.push(m.url.clone());
+                        }
                     }
                 }
+                probe_urls.truncate(4);
+            } else {
+                // Before Step 3 activation, probe the public manifest endpoint so Step 2 doesn't hit 401 on protected /data/* files.
+                probe_urls.push(url.to_owned());
             }
-            probe_urls.truncate(4);
         }
     }
 
@@ -306,6 +312,9 @@ async fn install_port(
             "Latest published DukkanGames Port release {} is still below minimum supported version {}. Please retry in a few minutes.",
             installed.version, min_ver
         ));
+    }
+    if let Some(receipt) = load_current_machine_receipt() {
+        let _ = sync_receipt_to_port_cache(&receipt);
     }
     Ok(installed)
 }
@@ -546,6 +555,9 @@ fn finalize_port_config(
     };
     save_port_config(&default_port_config_path(), Some(&language), gpath)
         .map_err(|e| e.to_string())?;
+    if let Some(receipt) = load_current_machine_receipt() {
+        let _ = sync_receipt_to_port_cache(&receipt);
+    }
 
     if launch_now {
         let dir = port_dir
@@ -586,11 +598,14 @@ fn open_external_url(url: String) -> Result<(), String> {
             | "wa.me"
             | "github.com"
             | "aka.ms"
+            | "nvidia.com"
+            | "www.nvidia.com"
             | "learn.microsoft.com"
             | "support.microsoft.com"
             | "www.microsoft.com"
     ) || host.ends_with(".dukkangames.com")
         || host.ends_with(".github.com")
+        || host.ends_with(".nvidia.com")
         || host.ends_with(".microsoft.com");
     if !allowed {
         return Err("Untrusted external host is not permitted".to_owned());
