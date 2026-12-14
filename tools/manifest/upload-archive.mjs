@@ -2,13 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { validateRelativePath, validateVersionToken } from './manifest-lib.mjs';
+import { createExcludeMatcher, validateRelativePath, validateVersionToken } from './manifest-lib.mjs';
 
 export function parseUploadArchiveArgs(argv) {
   const args = {
     identifier: 'gta-vi-2026-12-1',
     dataVersion: '2026.12.1',
-    dryRun: false
+    dryRun: false,
+    excludes: []
   };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
@@ -16,6 +17,7 @@ export function parseUploadArchiveArgs(argv) {
     if (flag === '--dir' && next) { args.dir = next; i++; }
     else if (flag === '--identifier' && next) { args.identifier = next; i++; }
     else if (flag === '--data-version' && next) { args.dataVersion = next; i++; }
+    else if (flag === '--exclude' && next) { args.excludes.push(next); i++; }
     else if (flag === '--dry-run') { args.dryRun = true; }
     else if (flag === '--help' || flag === '-h') { args.help = true; }
     else throw new Error(`Unknown or incomplete argument: ${flag}`);
@@ -23,7 +25,7 @@ export function parseUploadArchiveArgs(argv) {
   return args;
 }
 
-export function buildArchiveUploadPlan({ dir, identifier, dataVersion }) {
+export function buildArchiveUploadPlan({ dir, identifier, dataVersion, excludes = [] }) {
   const version = validateVersionToken(dataVersion, 'dataVersion');
   const item = String(identifier || '').trim();
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{2,99}$/.test(item)) {
@@ -31,14 +33,16 @@ export function buildArchiveUploadPlan({ dir, identifier, dataVersion }) {
   }
   const absRoot = resolve(dir);
   const ignored = new Set(['data-manifest.json', 'data-manifest.json.sig', '.quarantine', 'download-state.json']);
+  const matchesExclude = createExcludeMatcher(excludes);
   const files = [];
   function walk(cur) {
     for (const entry of readdirSync(cur, { withFileTypes: true })) {
-      if (ignored.has(entry.name) || entry.name.endsWith('.part')) continue;
+      if (ignored.has(entry.name) || entry.name.endsWith('.part') || matchesExclude(entry.name)) continue;
       const full = resolve(cur, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile()) {
         const rel = relative(absRoot, full).split(sep).join('/');
+        if (ignored.has(rel) || matchesExclude(entry.name, rel)) continue;
         validateRelativePath(rel);
         const remoteName = `${version}/${rel}`;
         files.push({ localPath: full, remoteName, bytes: statSync(full).size });
@@ -65,7 +69,7 @@ export function runUploadArchive(argv = process.argv.slice(2), { execFn = execFi
   const args = parseUploadArchiveArgs(argv);
   if (args.help) {
     console.log(
-      'Usage: node tools/manifest/upload-archive.mjs --dir <game-data-dir> --identifier <ia-item-id> [--data-version 2026.12.1] [--dry-run]'
+      'Usage: node tools/manifest/upload-archive.mjs --dir <game-data-dir> --identifier <ia-item-id> [--data-version 2026.12.1] [--exclude pattern]... [--dry-run]'
     );
     return { ok: true, help: true };
   }

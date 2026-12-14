@@ -51,17 +51,31 @@ impl Default for DownloaderRuntimeState {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardReadResult {
+    pub ok: bool,
+    pub text: Option<String>,
+}
+
 /// Reads plain UTF-16 text directly from the Windows clipboard without WebView2 permission popups.
 #[cfg(windows)]
-pub fn read_windows_clipboard_text() -> Option<String> {
+pub fn read_windows_clipboard_text() -> ClipboardReadResult {
     use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
         if OpenClipboard(None).is_err() {
-            return None;
+            return ClipboardReadResult { ok: false, text: None };
+        }
+        // Empty clipboard or non-text clipboard (e.g. screenshot) is valid — don't fall back to WebView2 permission prompt.
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            let _ = CloseClipboard();
+            return ClipboardReadResult { ok: true, text: None };
         }
         let result = (|| -> Option<String> {
             let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
@@ -87,13 +101,13 @@ pub fn read_windows_clipboard_text() -> Option<String> {
             }
         })();
         let _ = CloseClipboard();
-        result
+        ClipboardReadResult { ok: true, text: result }
     }
 }
 
 #[cfg(not(windows))]
-pub fn read_windows_clipboard_text() -> Option<String> {
-    None
+pub fn read_windows_clipboard_text() -> ClipboardReadResult {
+    ClipboardReadResult { ok: false, text: None }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -168,7 +182,7 @@ fn config_save_error_result(path: &str, err: &anyhow::Error) -> ExistingFolderRe
     }
 }
 
-async fn wait_for_cancel(cancel_flag: Option<&AtomicBool>) {
+pub async fn wait_for_cancel(cancel_flag: Option<&AtomicBool>) {
     match cancel_flag {
         Some(flag) => {
             while !flag.load(Ordering::SeqCst) {
@@ -260,65 +274,96 @@ where
         if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
             return paused_existing_folder_result(trimmed);
         }
-        if let Ok(manifest) = fetched {
-            return match verify_and_repair(
-                client,
-                &manifest,
-                public_key,
-                &path,
-                cfg,
-                false,
-                cancel_flag,
-                on_progress,
-            )
-            .await
-            {
-                Ok(rep) if rep.cancelled => ExistingFolderResult {
-                    ok: false,
-                    cancelled: true,
-                    path: trimmed.to_owned(),
-                    message_en: rep.message_en.clone(),
-                    message_ar: rep.message_ar.clone(),
-                    verified: Some(rep),
-                },
-                Ok(rep) if rep.ok => {
-                    if let Err(err) = save_port_config(config_path, None, Some(trimmed)) {
-                        return config_save_error_result(trimmed, &err);
-                    }
-                    ExistingFolderResult {
-                        ok: true,
-                        cancelled: false,
+        match fetched {
+            Ok(manifest) => {
+                return match verify_and_repair(
+                    client,
+                    &manifest,
+                    public_key,
+                    &path,
+                    cfg,
+                    false,
+                    cancel_flag,
+                    on_progress,
+                )
+                .await
+                {
+                    Ok(rep) if rep.cancelled => ExistingFolderResult {
+                        ok: false,
+                        cancelled: true,
                         path: trimmed.to_owned(),
                         message_en: rep.message_en.clone(),
                         message_ar: rep.message_ar.clone(),
                         verified: Some(rep),
+                    },
+                    Ok(rep) if rep.ok => {
+                        if let Err(err) = save_port_config(config_path, None, Some(trimmed)) {
+                            return config_save_error_result(trimmed, &err);
+                        }
+                        ExistingFolderResult {
+                            ok: true,
+                            cancelled: false,
+                            path: trimmed.to_owned(),
+                            message_en: rep.message_en.clone(),
+                            message_ar: rep.message_ar.clone(),
+                            verified: Some(rep),
+                        }
                     }
+                    Ok(rep) => ExistingFolderResult {
+                        ok: false,
+                        cancelled: false,
+                        path: trimmed.to_owned(),
+                        message_en: if rep.verified_ok > 0 {
+                            format!(
+                                "This folder is missing {} expected game file(s) ({} matched). Pick the exact game folder, or use 'Verify / Repair Files' to download what's missing.",
+                                rep.missing_unrepaired, rep.verified_ok
+                            )
+                        } else {
+                            format!(
+                                "This folder does not contain matching game files ({} missing). Pick the exact folder that already holds your game data, or use Full Download instead.",
+                                rep.missing_unrepaired
+                            )
+                        },
+                        message_ar: if rep.verified_ok > 0 {
+                            format!(
+                                "هذا المجلد ينقصه {} ملفات من اللعبة ({} مطابقة). اختر مجلد اللعبة الصحيح، أو استخدم «فحص وإصلاح الملفات» لتحميل الملفات الناقصة.",
+                                rep.missing_unrepaired, rep.verified_ok
+                            )
+                        } else {
+                            "هذا المجلد لا يحتوي على ملفات اللعبة المطابقة. اختر المجلد الصحيح الذي يحتوي على ملفات اللعبة، أو ارجع للتحميل الكامل.".to_owned()
+                        },
+                        verified: Some(rep),
+                    },
+                    Err(err) => ExistingFolderResult {
+                        ok: false,
+                        cancelled: false,
+                        path: trimmed.to_owned(),
+                        verified: None,
+                        message_en: format!(
+                            "Could not verify the files in that folder ({err}). Make sure the drive is connected and no other program is locking the files, then try again."
+                        ),
+                        message_ar: "تعذر فحص الملفات داخل هذا المجلد. تأكد أن القرص متصل ولا يوجد برنامج آخر يستخدم الملفات، ثم حاول مجدداً.".to_owned(),
+                    },
+                };
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let is_security_or_validation = msg.contains("Invalid manifest")
+                    || msg.contains("Unsupported manifest")
+                    || msg.contains("signature")
+                    || msg.contains("Ed25519")
+                    || msg.contains("Manifest URL must use HTTPS");
+                if is_security_or_validation {
+                    return ExistingFolderResult {
+                        ok: false,
+                        cancelled: false,
+                        path: trimmed.to_owned(),
+                        verified: None,
+                        message_en: "Could not validate the official file manifest signature or URL. Please try again later or contact support.".to_owned(),
+                        message_ar: "تعذر التحقق من توقيع قائمة الملفات الرسمية أو صحتها. يرجى المحاولة لاحقاً أو التواصل مع الدعم.".to_owned(),
+                    };
                 }
-                Ok(rep) => ExistingFolderResult {
-                    ok: false,
-                    cancelled: false,
-                    path: trimmed.to_owned(),
-                    message_en: format!(
-                        "This folder is missing {} expected game file(s) ({} matched). Pick the exact game folder, or use 'Verify / Repair Files' to download what's missing.",
-                        rep.missing_unrepaired, rep.verified_ok
-                    ),
-                    message_ar: format!(
-                        "هذا المجلد ينقصه {} ملفات من اللعبة ({} مطابقة). اختر مجلد اللعبة الصحيح، أو استخدم «فحص وإصلاح الملفات» لتحميل الملفات الناقصة.",
-                        rep.missing_unrepaired, rep.verified_ok
-                    ),
-                    verified: Some(rep),
-                },
-                Err(err) => ExistingFolderResult {
-                    ok: false,
-                    cancelled: false,
-                    path: trimmed.to_owned(),
-                    verified: None,
-                    message_en: format!(
-                        "Could not verify the files in that folder ({err}). Make sure the drive is connected and no other program is locking the files, then try again."
-                    ),
-                    message_ar: "تعذر فحص الملفات داخل هذا المجلد. تأكد أن القرص متصل ولا يوجد برنامج آخر يستخدم الملفات، ثم حاول مجدداً.".to_owned(),
-                },
-            };
+            }
         }
     }
 
@@ -335,9 +380,9 @@ where
         cancelled: false,
         path: trimmed.to_owned(),
         verified: None,
-        message_en: "Game folder saved! You're ready to continue and launch Dukkan Port."
+        message_en: "Game folder saved! Offline mode — files were not verified online because the update server could not be reached."
             .to_owned(),
-        message_ar: "تم حفظ مجلد اللعبة بنجاح! يمكنك المتابعة وتشغيل دكّان بورت الآن.".to_owned(),
+        message_ar: "تم حفظ مجلد اللعبة! (لم يتم الفحص عبر الإنترنت لتعذر الوصول للخادم حالياً) — يمكنك المتابعة وتشغيل دكّان بورت.".to_owned(),
     }
 }
 

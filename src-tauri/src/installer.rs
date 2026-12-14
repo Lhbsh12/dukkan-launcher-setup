@@ -334,7 +334,7 @@ where
     if let Some(parent) = part_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let existing = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    let mut existing = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
     if let Some(total) = expected_total {
         if existing == total && total > 0 {
             on_progress(InstallProgress {
@@ -344,61 +344,86 @@ where
             });
             return Ok(());
         }
+        if existing > total {
+            let _ = fs::remove_file(part_path);
+            existing = 0;
+        }
     }
 
-    let mut req = client
-        .get(url)
-        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"));
-    if existing > 0 {
-        req = req.header("Range", format!("bytes={existing}-"));
-    }
-    let resp = tokio::time::timeout(Duration::from_secs(30), req.send())
-        .await
-        .map_err(|_| anyhow!("Timed out connecting to {url}"))?
-        .with_context(|| format!("Downloading {url}"))?;
-    let status = resp.status();
+    for attempt in 0..2 {
+        let mut req = client
+            .get(url)
+            .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"));
+        if existing > 0 {
+            req = req.header("Range", format!("bytes={existing}-"));
+        }
+        let resp = tokio::time::timeout(Duration::from_secs(30), req.send())
+            .await
+            .map_err(|_| anyhow!("Timed out connecting to {url}"))?
+            .with_context(|| format!("Downloading {url}"))?;
+        let status = resp.status();
 
-    let (mut file, mut written, known_total) = if status.as_u16() == 206 {
-        let mut f = OpenOptions::new().create(true).append(true).open(part_path)?;
-        f.seek(SeekFrom::End(0))?;
-        let remaining = resp.content_length().unwrap_or(0);
-        let total = expected_total.unwrap_or_else(|| existing.saturating_add(remaining));
-        (f, existing, total)
-    } else if status.is_success() {
-        let f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(part_path)?;
-        let total = resp.content_length().or(expected_total).unwrap_or(0);
-        (f, 0u64, total)
-    } else if status.as_u16() == 416 && expected_total.is_some_and(|t| existing == t) {
-        on_progress(InstallProgress {
-            stage: stage.to_owned(),
-            bytes_downloaded: existing,
-            total_bytes: existing,
-        });
+        if status.as_u16() == 416 {
+            let content_range_total = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit('/').next())
+                .and_then(|n| n.trim().parse::<u64>().ok());
+            if expected_total.is_some_and(|t| existing == t)
+                || content_range_total.is_some_and(|t| existing == t && t > 0)
+            {
+                on_progress(InstallProgress {
+                    stage: stage.to_owned(),
+                    bytes_downloaded: existing,
+                    total_bytes: existing,
+                });
+                return Ok(());
+            }
+            if attempt == 0 {
+                let _ = fs::remove_file(part_path);
+                existing = 0;
+                continue;
+            }
+            bail!("HTTP 416 while downloading {url}");
+        }
+
+        let (mut file, mut written, known_total) = if status.as_u16() == 206 {
+            let mut f = OpenOptions::new().create(true).append(true).open(part_path)?;
+            f.seek(SeekFrom::End(0))?;
+            let remaining = resp.content_length().unwrap_or(0);
+            let total = expected_total.unwrap_or_else(|| existing.saturating_add(remaining));
+            (f, existing, total)
+        } else if status.is_success() {
+            let f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(part_path)?;
+            let total = resp.content_length().or(expected_total).unwrap_or(0);
+            (f, 0u64, total)
+        } else {
+            bail!("HTTP {} while downloading {}", status.as_u16(), url);
+        };
+
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = tokio::time::timeout(Duration::from_secs(30), stream.next())
+            .await
+            .map_err(|_| anyhow!("Download stalled while receiving {url}"))?
+        {
+            let chunk = chunk_res.context("Reading installer stream chunk")?;
+            file.write_all(&chunk)?;
+            written = written.saturating_add(chunk.len() as u64);
+            on_progress(InstallProgress {
+                stage: stage.to_owned(),
+                bytes_downloaded: written,
+                total_bytes: known_total.max(written),
+            });
+        }
+        file.flush()?;
         return Ok(());
-    } else {
-        bail!("HTTP {} while downloading {}", status.as_u16(), url);
-    };
-
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = tokio::time::timeout(Duration::from_secs(30), stream.next())
-        .await
-        .map_err(|_| anyhow!("Download stalled while receiving {url}"))?
-    {
-        let chunk = chunk_res.context("Reading installer stream chunk")?;
-        file.write_all(&chunk)?;
-        written = written.saturating_add(chunk.len() as u64);
-        on_progress(InstallProgress {
-            stage: stage.to_owned(),
-            bytes_downloaded: written,
-            total_bytes: known_total.max(written),
-        });
     }
-    file.flush()?;
-    Ok(())
+    unreachable!()
 }
 
 pub fn sha256_file_hex(path: &Path) -> Result<String> {
@@ -460,8 +485,7 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
                 };
                 if !replaced {
                     bail!(
-                        "Could not update {} because it is currently open. Close Dukkan Port first and try again.",
-                        enclosed.display()
+                        "Could not update Dukkan Port because its launcher files are currently open. Close Dukkan Port first and try again."
                     );
                 }
             }
@@ -517,6 +541,7 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
     // Use Windows Shell SpecialFolders so OneDrive-redirected Desktops (default on Windows 11)
     // and localized Start Menu folders receive the visible Dukkan Port icon!
     let ps_script = concat!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
         "$ErrorActionPreference='Stop';",
         "$w = New-Object -ComObject WScript.Shell;",
         "$desk = $w.SpecialFolders('Desktop');",
@@ -837,7 +862,12 @@ where
     save_port_config(config_path, Some(language), game_path)?;
 
     let shortcuts_created = if create_shortcuts_flag {
-        create_windows_shortcuts(&launcher_exe).unwrap_or_default()
+        let exe_for_shortcuts = launcher_exe.clone();
+        tokio::task::spawn_blocking(move || create_windows_shortcuts(&exe_for_shortcuts))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -987,5 +1017,59 @@ mod tests {
         let merged = load_saved_port_config(&primary, &legacy).unwrap();
         assert_eq!(merged.language, "en");
         assert_eq!(merged.game_path, r"D:\Games\Legacy");
+    }
+
+    #[tokio::test]
+    async fn download_resumable_file_handles_416_when_expected_total_is_none() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = b"0123456789abcdef".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload_srv = payload.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                let p = payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("Range: bytes=") {
+                        let header = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\n\r\n",
+                            p.len()
+                        );
+                        let _ = s.write_all(header.as_bytes()).await;
+                    } else {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            p.len()
+                        );
+                        let _ = s.write_all(header.as_bytes()).await;
+                        let _ = s.write_all(&p).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("http://127.0.0.1:{port}/asset.zip");
+        let client = Client::new();
+
+        // Case 1: exact-size .part with expected_total = None -> accepts HTTP 416 bytes */len
+        let exact_part = dir.path().join("exact.part");
+        fs::write(&exact_part, &payload).unwrap();
+        download_resumable_file(&client, &url, &exact_part, None, "test", |_| {}).await.unwrap();
+        assert_eq!(fs::read(&exact_part).unwrap(), payload);
+
+        // Case 2: oversized/corrupt .part with expected_total = None -> clears .part and retries cleanly
+        let over_part = dir.path().join("oversized.part");
+        fs::write(&over_part, vec![b'z'; payload.len() + 10]).unwrap();
+        download_resumable_file(&client, &url, &over_part, None, "test", |_| {}).await.unwrap();
+        assert_eq!(fs::read(&over_part).unwrap(), payload);
+
+        srv.abort();
     }
 }

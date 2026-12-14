@@ -248,8 +248,12 @@ pub async fn download_and_install_vcpp() -> Result<VcppInstallResult> {
                 "try {",
                 "  $p = Start-Process -FilePath $env:DKN_VCREDIST -ArgumentList '/install','/passive','/norestart' -Verb RunAs -Wait -PassThru;",
                 "  Write-Output ('EXIT:' + $p.ExitCode);",
-                "} catch [System.ComponentModel.Win32Exception] {",
-                "  if ($_.Exception.NativeErrorCode -eq 1223) { Write-Output 'EXIT:1223' } else { throw }",
+                "} catch {",
+                "  $ex = $_.Exception;",
+                "  $code = $null;",
+                "  if ($ex -and $ex.PSObject.Properties['NativeErrorCode']) { $code = $ex.NativeErrorCode }",
+                "  elseif ($ex -and $ex.InnerException -and $ex.InnerException.PSObject.Properties['NativeErrorCode']) { $code = $ex.InnerException.NativeErrorCode };",
+                "  if ($code -eq 1223) { Write-Output 'EXIT:1223' } else { throw }",
                 "}"
             );
             let run_out = Command::new("powershell.exe")
@@ -767,15 +771,16 @@ fn detect_gpu_check() -> (CheckItem, String) {
             .trim()
             .to_owned();
         let lower = gpu_name.to_ascii_lowercase();
-        let is_rtx = lower.contains("rtx") || desc.VendorId == 0x10DE;
+        let is_nvidia = lower.contains("rtx") || lower.contains("gtx") || lower.contains("nvidia") || desc.VendorId == 0x10DE;
+        let is_rtx = lower.contains("rtx");
         if is_rtx {
             let item = CheckItem {
                 id: "gpu".to_owned(),
                 level: "green".to_owned(),
                 title_en: format!("Graphics Card: {gpu_name}"),
                 title_ar: format!("كرت الشاشة: {gpu_name}"),
-                detail_en: "Compatible graphics card detected.".to_owned(),
-                detail_ar: "كرت الشاشة على جهازك متوافق وجاهز.".to_owned(),
+                detail_en: "Compatible NVIDIA RTX graphics card detected.".to_owned(),
+                detail_ar: "كرت الشاشة على جهازك متوافق وجاهز (NVIDIA RTX).".to_owned(),
                 action_url: None,
                 action_label_en: None,
                 action_label_ar: None,
@@ -788,10 +793,16 @@ fn detect_gpu_check() -> (CheckItem, String) {
             level: "yellow".to_owned(),
             title_en: format!("Graphics Card: {gpu_name}"),
             title_ar: format!("كرت الشاشة: {gpu_name}"),
-            detail_en: "NVIDIA RTX is recommended for best performance with Dukkan Port, but you can still continue."
-                .to_owned(),
-            detail_ar: "يُفضّل كرت شاشة NVIDIA RTX لأفضل أداء مع دكّان بورت، ويمكنك المتابعة بشكل طبيعي."
-                .to_owned(),
+            detail_en: if is_nvidia {
+                "NVIDIA GPU detected — an RTX series card is recommended for best performance, or adjust presets if needed.".to_owned()
+            } else {
+                "NVIDIA RTX is recommended for best performance with Dukkan Port, but you can still continue.".to_owned()
+            },
+            detail_ar: if is_nvidia {
+                "تم اكتشاف كرت NVIDIA — يُفضّل كرت من فئة RTX لأفضل أداء، ويمكنك المتابعة بشكل طبيعي.".to_owned()
+            } else {
+                "يُفضّل كرت شاشة NVIDIA RTX لأفضل أداء مع دكّان بورت، ويمكنك المتابعة بشكل طبيعي.".to_owned()
+            },
             action_url: None,
             action_label_en: None,
             action_label_ar: None,

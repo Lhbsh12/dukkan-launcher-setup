@@ -192,9 +192,21 @@ test('CLI helpers generate-manifest, sync-r2, and upload-archive execute dry-run
     assert.equal(r2Dry.dryRun, true);
     assert.match(r2Dry.commands[0], /rclone copy .*r2:dukkan-data\/data\/2026\.12\.2 --checksum/);
 
+    const r2NoPrune = runSyncR2(
+      ['--dir', dataDir, '--manifest', outFile, '--data-version', '2026.12.2'],
+      {
+        execFn: (cmd, args) => {
+          if (args[0] === 'listremotes') return 'r2:\ngdrive:\n';
+          if (args[0] === 'copy' || args[0] === 'copyto') return '';
+          throw new Error(`Unexpected purge/lsf when --prune is off: ${cmd} ${args.join(' ')}`);
+        }
+      }
+    );
+    assert.deepEqual(r2NoPrune.pruned, []);
+
     const r2PruneLog = [];
     const r2Mock = runSyncR2(
-      ['--dir', dataDir, '--manifest', outFile, '--data-version', '2026.12.2'],
+      ['--dir', dataDir, '--manifest', outFile, '--data-version', '2026.12.2', '--prune'],
       {
         execFn: (cmd, args) => {
           r2PruneLog.push([cmd, args]);
@@ -207,7 +219,8 @@ test('CLI helpers generate-manifest, sync-r2, and upload-archive execute dry-run
     assert.deepEqual(r2Mock.pruned, ['2026.11.0']);
     assert.ok(r2PruneLog.some(([c, a]) => c === 'rclone' && a[0] === 'purge' && a[1].endsWith('/2026.11.0')));
 
-    const iaDry = runUploadArchive(['--dir', dataDir, '--identifier', 'dukkan-game-data-2026-12-2', '--data-version', '2026.12.2', '--dry-run']);
+    writeFileSync(join(dataDir, 'debug.log'), Buffer.from('LOG-SKIP'));
+    const iaDry = runUploadArchive(['--dir', dataDir, '--identifier', 'dukkan-game-data-2026-12-2', '--data-version', '2026.12.2', '--exclude', '*.log', '--dry-run']);
     assert.equal(iaDry.ok, true);
     assert.equal(iaDry.fileCount, 3);
   } finally {
@@ -254,16 +267,13 @@ test('emits canonical cross-language test-vector.json signed with persistent man
   const verified = verifyManifest(manifest, publicKeyHex);
   assert.equal(verified.ok, true);
 
-  if (persistent) {
-    const vectorPath = resolve('tools/manifest/test-vector.json');
-    const expectedPayload = buildSigningPayload(manifest);
-    const outObj = {
-      publicKeyHex,
-      signingPayload: expectedPayload,
-      manifest
-    };
-    writeFileSync(vectorPath, JSON.stringify(outObj, null, 2) + '\n', 'utf8');
-    assert.equal(existsSync(vectorPath), true);
+  const vectorPath = resolve('tools/manifest/test-vector.json');
+  assert.equal(existsSync(vectorPath), true);
+  const existingVector = JSON.parse(readFileSync(vectorPath, 'utf8'));
+  const expectedPayload = buildSigningPayload(manifest);
+  assert.equal(expectedPayload, existingVector.signingPayload);
+  if (persistent && publicKeyHex === existingVector.publicKeyHex) {
+    assert.equal(verifyManifest(existingVector.manifest, publicKeyHex).ok, true);
   }
 });
 
@@ -276,6 +286,7 @@ test('supports --exclude, resumable --hash-cache reuse, and sync-r2 S3/exclude f
     makeSampleDataTree(dataDir);
     writeFileSync(join(dataDir, 'unins000.dat'), Buffer.from('SKIP-UNINSTALLER-DAT'));
     writeFileSync(join(dataDir, 'unins000.exe'), Buffer.from('SKIP-UNINSTALLER-EXE'));
+    writeFileSync(join(dataDir, 'trace.log'), Buffer.from('SKIP-GLOB-LOG'));
 
     const { privateKeyPem, publicKeyHex } = getManifestKeys();
     const keyFile = join(dir, 'signing.key');
@@ -288,6 +299,7 @@ test('supports --exclude, resumable --hash-cache reuse, and sync-r2 S3/exclude f
       '--min-client-version', '1.1.4',
       '--exclude', 'unins000.dat',
       '--exclude', 'unins000.exe',
+      '--exclude', '*.log',
       '--hash-cache', cacheFile,
       '--key', keyFile,
       '--dry-run'
@@ -298,7 +310,7 @@ test('supports --exclude, resumable --hash-cache reuse, and sync-r2 S3/exclude f
 
     const events = [];
     const scanReuse = await scanDataDirectory(dataDir, {
-      excludeNames: ['unins000.dat', 'unins000.exe'],
+      excludeNames: ['unins000.dat', 'unins000.exe', '*.log'],
       hashCachePath: cacheFile,
       onProgress: (ev) => events.push(ev)
     });
@@ -314,6 +326,7 @@ test('supports --exclude, resumable --hash-cache reuse, and sync-r2 S3/exclude f
       '--min-client-version', '1.1.4',
       '--exclude', 'unins000.dat',
       '--exclude', 'unins000.exe',
+      '--exclude', '*.log',
       '--hash-cache', cacheFile,
       '--key', keyFile
     ]);

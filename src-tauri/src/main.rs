@@ -29,6 +29,15 @@ use dukkan_setup::{
 };
 use tauri::{AppHandle, Emitter, State};
 
+fn require_non_empty_trimmed(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Err(format!("{label} path cannot be empty."))
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
 fn load_current_machine_receipt() -> Option<ActivationReceipt> {
     collect_fingerprint()
         .ok()
@@ -42,7 +51,7 @@ fn get_initial_state() -> InitialWizardState {
 }
 
 #[tauri::command]
-fn read_clipboard_text() -> Option<String> {
+fn read_clipboard_text() -> dukkan_setup::ClipboardReadResult {
     dukkan_setup::read_windows_clipboard_text()
 }
 
@@ -50,16 +59,12 @@ fn read_clipboard_text() -> Option<String> {
 async fn activate_code(
     state: State<'_, DownloaderRuntimeState>,
     code: String,
-    api_base: Option<String>,
 ) -> Result<ActivationResult, String> {
     let fp = collect_fingerprint().map_err(|e| e.to_string())?;
     let (os_summary, gpu_summary) = collect_os_gpu_summary();
-    let base = api_base
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_API_BASE.to_owned());
     Ok(activate_code_with_api(
         &state.client,
-        &base,
+        DEFAULT_API_BASE,
         &default_activation_cache_path(),
         &code,
         &fp.machine_hash,
@@ -110,7 +115,8 @@ async fn run_preflight(
     manifest_url: Option<String>,
     fallback_total_bytes: Option<u64>,
 ) -> Result<PreflightReport, String> {
-    let target = PathBuf::from(target_dir.trim());
+    let trimmed_target = require_non_empty_trimmed(&target_dir, "Target game folder")?;
+    let target = PathBuf::from(&trimmed_target);
     let mut total_bytes = fallback_total_bytes.unwrap_or(0);
     let mut already_bytes = 0u64;
     let mut probe_urls = Vec::new();
@@ -197,7 +203,8 @@ async fn install_port(
             }
         })
         .unwrap_or_else(|| DEFAULT_PORT_REPO.to_owned());
-    let install_path = PathBuf::from(install_dir.trim());
+    let install_trimmed = require_non_empty_trimmed(&install_dir, "Dukkan Port install folder")?;
+    let install_path = PathBuf::from(&install_trimmed);
     let cfg_path = default_port_config_path();
     let app_clone = app.clone();
     install_verified_port(
@@ -225,30 +232,48 @@ async fn start_game_download(
     manifest_url: String,
     target_dir: String,
     mode: String,
-    api_base: Option<String>,
 ) -> Result<DownloadOutcome, String> {
+    let target_trimmed = require_non_empty_trimmed(&target_dir, "Game target folder")?;
     state.cancel_flag.store(false, Ordering::SeqCst);
-    let manifest = fetch_verified_manifest(&state.client, manifest_url.trim(), MANIFEST_PUBLIC_KEY)
-        .await
-        .map_err(|e| e.to_string())?;
+    let manifest_res = tokio::select! {
+        biased;
+        _ = dukkan_setup::wait_for_cancel(Some(&state.cancel_flag)) => {
+            return Ok(DownloadOutcome {
+                status: "paused_aborted".to_owned(),
+                degradation_step: 1,
+                verify_result: "failed".to_owned(),
+                files_verified: 0,
+                files_deferred: 0,
+                files_repaired: 0,
+                bytes_transferred: 0,
+                total_bytes: 0,
+                mirror_switches: 0,
+                retry_count: 0,
+                host_used: "none".to_owned(),
+                quarantined_files: Vec::new(),
+                deficit_bytes: None,
+                message_en: "Download paused cleanly; resume anytime from saved progress.".to_owned(),
+                message_ar: "تم إيقاف التحميل مؤقتاً مع حفظ التقدم للاستئناف لاحقاً.".to_owned(),
+            });
+        }
+        res = fetch_verified_manifest(&state.client, manifest_url.trim(), MANIFEST_PUBLIC_KEY) => res,
+    };
+    let manifest = manifest_res.map_err(|e| e.to_string())?;
     let dl_mode = if mode.eq_ignore_ascii_case("critical") || mode.eq_ignore_ascii_case("criticalOnly") {
         DownloadMode::CriticalOnly
     } else {
         DownloadMode::Full
     };
-    let mut cfg = DownloaderConfig {
+    let cfg = DownloaderConfig {
         activation_receipt: load_current_machine_receipt(),
         ..DownloaderConfig::default()
     };
-    if let Some(base) = api_base.filter(|s| !s.trim().is_empty()) {
-        cfg.api_base = Some(base);
-    }
     let app_clone = app.clone();
     let outcome = download_game_data(
         &state.client,
         &manifest,
         MANIFEST_PUBLIC_KEY,
-        &PathBuf::from(target_dir.trim()),
+        &PathBuf::from(&target_trimmed),
         dl_mode,
         &cfg,
         Some(&state.cancel_flag),
@@ -260,7 +285,7 @@ async fn start_game_download(
     .map_err(|e| e.to_string())?;
 
     if matches!(outcome.status.as_str(), "completed" | "selective_completed") {
-        let _ = save_port_config(&default_port_config_path(), None, Some(target_dir.trim()));
+        let _ = save_port_config(&default_port_config_path(), None, Some(&target_trimmed));
     }
     Ok(outcome)
 }
@@ -277,25 +302,42 @@ async fn verify_or_repair_data(
     manifest_url: String,
     target_dir: String,
     refetch_missing: bool,
-    api_base: Option<String>,
 ) -> Result<VerifyRepairReport, String> {
+    let target_trimmed = require_non_empty_trimmed(&target_dir, "Game target folder")?;
     state.cancel_flag.store(false, Ordering::SeqCst);
-    let manifest = fetch_verified_manifest(&state.client, manifest_url.trim(), MANIFEST_PUBLIC_KEY)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut cfg = DownloaderConfig {
+    let manifest_res = tokio::select! {
+        biased;
+        _ = dukkan_setup::wait_for_cancel(Some(&state.cancel_flag)) => {
+            return Ok(VerifyRepairReport {
+                ok: false,
+                cancelled: true,
+                update_required: false,
+                verified_ok: 0,
+                repaired: 0,
+                fetched_deferred: 0,
+                missing_unrepaired: 0,
+                quarantined_files: Vec::new(),
+                bytes_transferred: 0,
+                mirror_switches: 0,
+                retry_count: 0,
+                host_used: "local-verify".to_owned(),
+                message_en: "Verification / repair paused cleanly.".to_owned(),
+                message_ar: "تم إيقاف الفحص والإصلاح مؤقتاً.".to_owned(),
+            });
+        }
+        res = fetch_verified_manifest(&state.client, manifest_url.trim(), MANIFEST_PUBLIC_KEY) => res,
+    };
+    let manifest = manifest_res.map_err(|e| e.to_string())?;
+    let cfg = DownloaderConfig {
         activation_receipt: load_current_machine_receipt(),
         ..DownloaderConfig::default()
     };
-    if let Some(base) = api_base.filter(|s| !s.trim().is_empty()) {
-        cfg.api_base = Some(base);
-    }
     let app_clone = app.clone();
     let report = verify_and_repair(
         &state.client,
         &manifest,
         MANIFEST_PUBLIC_KEY,
-        &PathBuf::from(target_dir.trim()),
+        &PathBuf::from(&target_trimmed),
         &cfg,
         refetch_missing,
         Some(&state.cancel_flag),
@@ -306,7 +348,7 @@ async fn verify_or_repair_data(
     .await
     .map_err(|e| e.to_string())?;
     if report.ok {
-        let _ = save_port_config(&default_port_config_path(), None, Some(target_dir.trim()));
+        let _ = save_port_config(&default_port_config_path(), None, Some(&target_trimmed));
     }
     Ok(report)
 }
@@ -318,16 +360,21 @@ async fn verify_existing_folder(
     target_dir: String,
     manifest_url: Option<String>,
 ) -> Result<ExistingFolderResult, String> {
+    let trimmed = require_non_empty_trimmed(&target_dir, "Game target folder")?;
     state.cancel_flag.store(false, Ordering::SeqCst);
+    let cfg = DownloaderConfig {
+        activation_receipt: load_current_machine_receipt(),
+        ..DownloaderConfig::default()
+    };
     let app_clone = app.clone();
     Ok(evaluate_existing_folder(
         &state.client,
-        &target_dir,
+        &trimmed,
         manifest_url.as_deref(),
         MANIFEST_PUBLIC_KEY,
         &default_port_config_path(),
         &OsSystemProvider,
-        &DownloaderConfig::default(),
+        &cfg,
         Some(&state.cancel_flag),
         move |evt| {
             let _ = app_clone.emit("game-download-progress", evt);
@@ -342,11 +389,12 @@ async fn export_checklist(
     manifest_url: String,
     dest_path: String,
 ) -> Result<String, String> {
+    let dest_trimmed = require_non_empty_trimmed(&dest_path, "Destination checklist")?;
     let manifest = fetch_verified_manifest(&state.client, manifest_url.trim(), MANIFEST_PUBLIC_KEY)
         .await
         .map_err(|e| e.to_string())?;
-    export_file_checklist(&manifest, &PathBuf::from(dest_path.trim())).map_err(|e| e.to_string())?;
-    Ok(dest_path)
+    export_file_checklist(&manifest, &PathBuf::from(&dest_trimmed)).map_err(|e| e.to_string())?;
+    Ok(dest_trimmed)
 }
 
 #[tauri::command]
@@ -356,19 +404,24 @@ async fn import_offline_package(
     bundle_dir: String,
     target_dir: String,
 ) -> Result<VerifyRepairReport, String> {
+    let b_trimmed = require_non_empty_trimmed(&bundle_dir, "Offline bundle folder")?;
+    let t_trimmed = require_non_empty_trimmed(&target_dir, "Game target folder")?;
     state.cancel_flag.store(false, Ordering::SeqCst);
     let cancel = std::sync::Arc::clone(&state.cancel_flag);
-    let bdir = PathBuf::from(bundle_dir.trim());
-    let tdir = PathBuf::from(target_dir.trim());
-    let target_trim = target_dir.trim().to_owned();
+    let bdir = PathBuf::from(&b_trimmed);
+    let tdir = PathBuf::from(&t_trimmed);
     let app_clone = app.clone();
 
     let rep = tokio::task::spawn_blocking(move || {
+        let cfg = DownloaderConfig {
+            activation_receipt: load_current_machine_receipt(),
+            ..DownloaderConfig::default()
+        };
         import_offline_bundle_with_progress(
             &bdir,
             &tdir,
             MANIFEST_PUBLIC_KEY,
-            &DownloaderConfig::default(),
+            &cfg,
             Some(&cancel),
             move |evt| {
                 let _ = app_clone.emit("game-download-progress", evt);
@@ -380,7 +433,7 @@ async fn import_offline_package(
     .map_err(|e| e.to_string())?;
 
     if rep.ok {
-        let _ = save_port_config(&default_port_config_path(), None, Some(&target_trim));
+        let _ = save_port_config(&default_port_config_path(), None, Some(&t_trimmed));
     }
     Ok(rep)
 }
@@ -435,15 +488,56 @@ fn open_external_url(url: String) -> Result<(), String> {
     if parsed.scheme() != "https" {
         return Err("Only HTTPS external URLs are permitted".to_owned());
     }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed = matches!(
+        host.as_str(),
+        "dukkangames.com"
+            | "www.dukkangames.com"
+            | "cdn.dukkangames.com"
+            | "wa.me"
+            | "github.com"
+            | "aka.ms"
+            | "learn.microsoft.com"
+            | "support.microsoft.com"
+            | "www.microsoft.com"
+    ) || host.ends_with(".dukkangames.com")
+        || host.ends_with(".github.com")
+        || host.ends_with(".microsoft.com");
+    if !allowed {
+        return Err("Untrusted external host is not permitted".to_owned());
+    }
+
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", parsed.as_str()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = parsed.as_str().encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("Could not open browser (ShellExecute code {rc})"));
+        }
     }
     Ok(())
 }

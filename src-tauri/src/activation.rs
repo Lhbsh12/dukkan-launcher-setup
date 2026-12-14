@@ -139,6 +139,9 @@ pub fn normalize_activation_code(raw: &str) -> Option<(String, String)> {
         let b1: String = body[0..4].iter().collect();
         let b2: String = body[4..8].iter().collect();
         let b3: String = body[8..12].iter().collect();
+        if b1 == "XXXX" && b2 == "XXXX" && b3 == "XXXX" {
+            continue;
+        }
         let formatted = format!("DKN-{b1}-{b2}-{b3}");
         let prefix = format!("DKN-{b1}");
         return Some((formatted, prefix));
@@ -270,7 +273,7 @@ pub async fn activate_code_with_api(
         .await
     {
         Ok(r) => r,
-        Err(err) => {
+        Err(_) => {
             return ActivationResult {
                 ok: false,
                 status: "network_error".to_owned(),
@@ -280,7 +283,7 @@ pub async fn activate_code_with_api(
                 whatsapp_url: Some(WHATSAPP_SUPPORT_BASE.to_owned()),
                 release: None,
                 receipt: None,
-                message_en: format!("Could not reach activation server: {err}. Check internet connection or continue offline fallback."),
+                message_en: "Could not reach activation server. Check your internet connection and try again.".to_owned(),
                 message_ar: "تعذر الاتصال بخادم التفعيل. تحقق من الاتصال بالإنترنت ثم أعد المحاولة.".to_owned(),
             };
         }
@@ -450,11 +453,12 @@ mod tests {
         assert_eq!(normalize_activation_code("DKN-SHORT"), None);
         // Must NEVER panic on UTF-8 multi-byte Arabic characters crossing byte offset 15
         assert_eq!(normalize_activation_code("DKN-ABCDE مرحبا بكم"), None);
-        // Must skip earlier "DKN" mentions in WhatsApp message and find the real code
+        // Must skip earlier "DKN" mentions and DKN-XXXX-XXXX-XXXX placeholders
         assert_eq!(
-            normalize_activation_code("Dukkan (DKN) order: DKN-ABCD-2345-EFGH enjoy!"),
+            normalize_activation_code("Dukkan (DKN) Example: DKN-XXXX-XXXX-XXXX -> Yours: DKN-ABCD-2345-EFGH enjoy!"),
             Some(("DKN-ABCD-2345-EFGH".to_owned(), "DKN-ABCD".to_owned()))
         );
+        assert_eq!(normalize_activation_code("DKN-XXXX-XXXX-XXXX"), None);
     }
 
     #[test]

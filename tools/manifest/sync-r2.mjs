@@ -16,7 +16,7 @@ export function parseSyncR2Args(argv) {
   const args = {
     remoteRoot: 'r2:dukkan-data/data',
     dataVersion: '2026.12.1',
-    prune: true,
+    prune: false,
     dryRun: false,
     excludes: [],
     transfers: '8',
@@ -38,6 +38,7 @@ export function parseSyncR2Args(argv) {
     else if (flag === '--s3-upload-concurrency' && next) { args.s3UploadConcurrency = parsePositiveIntOption(next, 's3UploadConcurrency'); i++; }
     else if (flag === '--stats' && next) { args.stats = String(next).trim(); i++; }
     else if (flag === '--retries' && next) { args.retries = parsePositiveIntOption(next, 'retries'); i++; }
+    else if (flag === '--prune') { args.prune = true; }
     else if (flag === '--no-prune') { args.prune = false; }
     else if (flag === '--dry-run') { args.dryRun = true; }
     else if (flag === '--help' || flag === '-h') { args.help = true; }
@@ -51,7 +52,7 @@ export function buildR2SyncPlan({
   manifest,
   dataVersion,
   remoteRoot = 'r2:dukkan-data/data',
-  prune = true,
+  prune = false,
   excludes = [],
   transfers = '8',
   s3ChunkSize = null,
@@ -128,7 +129,7 @@ export function runSyncR2(argv = process.argv.slice(2), { execFn = execFileSync 
   const args = parseSyncR2Args(argv);
   if (args.help) {
     console.log(
-      'Usage: node tools/manifest/sync-r2.mjs --dir <game-data-dir> [--manifest data-manifest.json] [--data-version 2026.12.1] [--remote-root r2:dukkan-data/data] [--exclude pattern]... [--transfers 8] [--s3-chunk-size 32M] [--s3-upload-concurrency 2] [--retries 10] [--stats 60s] [--no-prune] [--dry-run]'
+      'Usage: node tools/manifest/sync-r2.mjs --dir <game-data-dir> [--manifest data-manifest.json] [--data-version 2026.12.1] [--remote-root r2:dukkan-data/data] [--exclude pattern]... [--transfers 8] [--s3-chunk-size 32M] [--s3-upload-concurrency 2] [--retries 10] [--stats 60s] [--prune] [--dry-run]'
     );
     return { ok: true, help: true };
   }

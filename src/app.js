@@ -12,15 +12,18 @@
   const state = {
     step: 1,
     lang: 'en',
-    setupVersion: '1.1.5',
+    setupVersion: '1.1.6',
     locales: {},
     activated: false,
     cachedCodePrefix: null,
     preflightOk: false,
     lastPreflightReport: null,
     portInstalled: false,
+    portCheckSeq: 0,
     dataReady: false,
     downloadPaused: false,
+    lastDownloadMode: 'full',
+    lastDownloadPct: 0,
     busy: false,
     preflightBusy: false,
     preflightSeq: 0,
@@ -29,6 +32,9 @@
     portStageRaw: null,
     dataStageKey: 'readyLabel',
     dataStageVars: {},
+    statuses: {},
+    manifestInfo: null,
+    manifestErrorKey: null,
     portRepo: 'Lhbsh12/dukkan-port',
     portDir: '',
     gameDataDir: '',
@@ -56,7 +62,11 @@
     if (value === null || value === undefined) {
       bar.removeAttribute('value');
     } else {
-      bar.value = Math.max(0, Math.min(100, Number(value) || 0));
+      const clamped = Math.max(0, Math.min(100, Number(value) || 0));
+      bar.value = clamped;
+      if (id === 'data-progress-bar') {
+        state.lastDownloadPct = Math.round(clamped);
+      }
     }
   }
 
@@ -140,7 +150,7 @@
           fallbackLink.className = 'link-btn';
           fallbackLink.textContent =
             (state.lang === 'ar' ? check.actionLabelAr : check.actionLabelEn) || t('btnOpenVcppBrowser');
-          fallbackLink.addEventListener('click', () => invoke('open_external_url', { url: check.actionUrl }));
+          fallbackLink.addEventListener('click', () => openExternalUrl(check.actionUrl));
           actions.append(fallbackLink);
         }
         info.append(actions);
@@ -153,7 +163,7 @@
             ? check.actionLabelAr || check.actionUrl
             : check.actionLabelEn || check.actionUrl;
         act.textContent = friendlyLabel;
-        act.addEventListener('click', () => invoke('open_external_url', { url: check.actionUrl }));
+        act.addEventListener('click', () => openExternalUrl(check.actionUrl));
         info.append(act);
       }
       const badge = document.createElement('span');
@@ -162,6 +172,23 @@
         check.level === 'green' ? t('badgeOk') : check.level === 'yellow' ? t('badgeWarn') : t('badgeFail');
       row.append(info, badge);
       list.append(row);
+    }
+  }
+
+  function renderManifestSummary() {
+    const out = document.getElementById('manifest-summary');
+    if (!out) return;
+    if (state.manifestInfo) {
+      const info = state.manifestInfo;
+      const gb = (info.totalBytes / 1024 ** 3).toFixed(2);
+      out.textContent = t('manifestSummary', {
+        version: info.dataVersion,
+        files: info.fileCount,
+        critical: info.criticalCount,
+        gb
+      });
+    } else if (state.manifestErrorKey) {
+      out.textContent = t(state.manifestErrorKey);
     }
   }
 
@@ -174,32 +201,57 @@
       el.textContent = t(el.dataset.i18n);
     });
     document.querySelectorAll('.lang-btn').forEach((btn) => {
-      btn.classList.toggle('is-active', btn.dataset.lang === state.lang);
+      const active = btn.dataset.lang === state.lang;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
     });
-    document.getElementById('welcome-lang-ar')?.classList.toggle('is-selected', state.lang === 'ar');
-    document.getElementById('welcome-lang-en')?.classList.toggle('is-selected', state.lang === 'en');
+    const welcomeAr = document.getElementById('welcome-lang-ar');
+    const welcomeEn = document.getElementById('welcome-lang-en');
+    welcomeAr?.classList.toggle('is-selected', state.lang === 'ar');
+    welcomeEn?.classList.toggle('is-selected', state.lang === 'en');
+    welcomeAr?.setAttribute('aria-pressed', String(state.lang === 'ar'));
+    welcomeEn?.setAttribute('aria-pressed', String(state.lang === 'en'));
+
+    document.getElementById('step-pills')?.setAttribute('aria-label', t('stepsAriaLabel'));
+    document.getElementById('lang-switch-group')?.setAttribute('aria-label', t('langSwitchAriaLabel'));
 
     // Re-translate dynamic sections cleanly without breaking active busy locks or progress labels
+    renderStepPills();
     renderCachedBanner();
     renderOfflineBanner();
     renderPortInstalledUi();
     renderProgressLabels();
+    renderManifestSummary();
+    reRenderStatuses();
     if (state.lastPreflightReport) renderPreflightItems(state.lastPreflightReport);
     if (state.downloadPaused) {
-      document.getElementById('btn-start-full').textContent = t('btnResumeDownload');
+      const btnFull = document.getElementById('btn-start-full');
+      if (btnFull) btnFull.textContent = t('btnResumeDownload');
     }
+    const codeInp = document.getElementById('activation-code-input');
+    if (codeInp) updateCodeInputHint(codeInp.value);
     updateFinishSummary();
   }
 
   function renderStepPills() {
     const container = document.getElementById('step-pills');
+    if (!container) return;
     container.replaceChildren();
     for (let i = 1; i <= 6; i++) {
-      const span = document.createElement('span');
-      span.className = 'step-pill' + (i === state.step ? ' is-active' : i < state.step ? ' is-done' : '');
-      if (i === state.step) span.setAttribute('aria-current', 'step');
-      span.textContent = String(i);
-      container.append(span);
+      const li = document.createElement('li');
+      const isActive = i === state.step;
+      const isDone = i < state.step;
+      li.className = 'step-pill' + (isActive ? ' is-active' : isDone ? ' is-done' : '');
+      if (isActive) li.setAttribute('aria-current', 'step');
+      const num = document.createElement('span');
+      num.setAttribute('aria-hidden', 'true');
+      num.textContent = String(i);
+      const sr = document.createElement('span');
+      sr.className = 'sr-only';
+      const stateLabel = isActive ? t('stepCurrentSr') : isDone ? t('stepDoneSr') : t('stepPendingSr');
+      sr.textContent = t('stepItemSr', { step: i, state: stateLabel });
+      li.append(num, sr);
+      container.append(li);
     }
   }
 
@@ -210,6 +262,8 @@
     '#btn-use-cached',
     '#btn-activation-continue-inline',
     '#btn-install-vcpp',
+    '#btn-browse-data-s3',
+    '#btn-recheck',
     '#btn-install-port',
     '#btn-browse-port',
     '#port-install-dir',
@@ -241,12 +295,19 @@
         else if (btn.id === 'btn-s3-next') btn.disabled = state.preflightBusy || !state.preflightOk;
         else if (btn.id === 'btn-s4-next') btn.disabled = !state.portInstalled;
         else if (btn.id === 'btn-s5-next') btn.disabled = !state.dataReady;
+        else if (state.preflightBusy && btn.closest('[data-screen="3"]')) btn.disabled = true;
         else btn.disabled = restoreDisabled;
       }
     });
     document.querySelectorAll(BUSY_LOCKED_CONTROLS).forEach((el) => {
       el.disabled = state.busy;
     });
+    if (!state.busy && state.preflightBusy) {
+      const b3 = document.getElementById('btn-browse-data-s3');
+      const r3 = document.getElementById('btn-recheck');
+      if (b3) b3.disabled = true;
+      if (r3) r3.disabled = true;
+    }
     const btnPause = document.getElementById('btn-pause-download');
     if (btnPause) {
       btnPause.disabled = !(state.busy && cancellable);
@@ -260,45 +321,68 @@
     if (pctEl) pctEl.textContent = '…';
   }
 
-  function finalizeDataProgress(completed) {
+  function finalizeDataProgress(outcome) {
     const pctEl = document.getElementById('data-progress-pct');
-    if (completed) {
+    if (outcome === true || outcome === 'completed') {
       setProgress('data-progress-bar', 100);
       if (pctEl) pctEl.textContent = '100%';
       setDataProgressLabel('downloadDone');
+    } else if (outcome === 'paused') {
+      const pct = Math.max(0, Math.min(99, state.lastDownloadPct || 0));
+      setProgress('data-progress-bar', pct);
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      setDataProgressLabel(pct > 0 ? 'pausedWithPct' : 'pausedLabel', { pct });
     } else {
+      state.lastDownloadPct = 0;
       setProgress('data-progress-bar', 0);
       if (pctEl) pctEl.textContent = '0%';
       setDataProgressLabel('readyLabel');
     }
   }
 
+  async function refreshPortInstalled(dirOverride = null) {
+    const seq = ++state.portCheckSeq;
+    const dir = (dirOverride !== null ? dirOverride : state.portDir || '').trim();
+    if (!dir) {
+      state.portInstalled = false;
+      renderPortInstalledUi();
+      return false;
+    }
+    try {
+      const installed = await invoke('check_port_installed', { installDir: dir });
+      if (seq !== state.portCheckSeq) return state.portInstalled;
+      state.portInstalled = Boolean(installed);
+      renderPortInstalledUi();
+      return state.portInstalled;
+    } catch {
+      if (seq !== state.portCheckSeq) return state.portInstalled;
+      state.portInstalled = false;
+      renderPortInstalledUi();
+      return false;
+    }
+  }
+
   async function goToStep(step) {
-    if (state.busy) return;
+    if (state.busy || state.preflightBusy) return;
     state.step = step;
+    let activeSec = null;
     document.querySelectorAll('.screen-card').forEach((sec) => {
-      sec.hidden = Number(sec.dataset.screen) !== step;
+      const active = Number(sec.dataset.screen) === step;
+      sec.hidden = !active;
+      if (active) activeSec = sec;
     });
     renderStepPills();
-    if (step === 2) {
-      const inp = document.getElementById('activation-code-input');
-      if (!state.activated && inp) inp.focus();
+    window.scrollTo(0, 0);
+    if (step === 2 && !state.activated) {
+      document.getElementById('activation-code-input')?.focus();
+    } else {
+      activeSec?.querySelector('h1')?.focus({ preventScroll: true });
     }
     if (step === 3) {
       runPreflight();
     }
     if (step === 4) {
-      try {
-        const installed = await invoke('check_port_installed', {
-          installDir: state.portDir || null
-        });
-        if (installed) {
-          state.portInstalled = true;
-          renderPortInstalledUi();
-        }
-      } catch {
-        // Non-blocking check
-      }
+      await refreshPortInstalled();
     }
     if (step === 6) {
       updateFinishSummary();
@@ -316,12 +400,111 @@
     }
   }
 
-  function setStatus(boxId, textId, msg, kind = 'info') {
+  const STATUS_TEXT_ID = {
+    'welcome-status': 'welcome-status-text',
+    'activation-status': 'activation-status-text',
+    'preflight-status': 'preflight-status-text',
+    'port-status': 'port-status-text',
+    'data-status': 'data-status-text',
+    'finish-status': 'finish-status-text'
+  };
+
+  function activeStatusPair() {
+    switch (state.step) {
+      case 1:
+        return ['welcome-status', 'welcome-status-text'];
+      case 2:
+        return ['activation-status', 'activation-status-text'];
+      case 3:
+        return ['preflight-status', 'preflight-status-text'];
+      case 4:
+        return ['port-status', 'port-status-text'];
+      case 5:
+        return ['data-status', 'data-status-text'];
+      case 6:
+        return ['finish-status', 'finish-status-text'];
+      default:
+        return ['welcome-status', 'welcome-status-text'];
+    }
+  }
+
+  function applyStatusToDom(boxId, textId, msg, kind = 'info') {
     const box = document.getElementById(boxId);
     const p = document.getElementById(textId);
+    if (!box || !p) return;
     box.hidden = false;
     box.className = 'status-box' + (kind === 'error' ? ' is-error' : kind === 'ok' ? ' is-ok' : '');
+    box.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    box.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
     p.textContent = msg;
+  }
+
+  function setStatus(boxId, textId, msg, kind = 'info') {
+    state.statuses[boxId] = { mode: 'raw', textId, msg, kind };
+    applyStatusToDom(boxId, textId, msg, kind);
+  }
+
+  function setStatusKey(boxId, textId, key, vars = {}, kind = 'info') {
+    state.statuses[boxId] = { mode: 'key', textId, key, vars, kind };
+    applyStatusToDom(boxId, textId, t(key, vars), kind);
+  }
+
+  function setStatusLocalized(boxId, textId, msgEn, msgAr, kind = 'info') {
+    state.statuses[boxId] = { mode: 'localized', textId, msgEn, msgAr, kind };
+    applyStatusToDom(boxId, textId, state.lang === 'ar' ? msgAr : msgEn, kind);
+  }
+
+  function clearStatus(boxId) {
+    delete state.statuses[boxId];
+    const box = document.getElementById(boxId);
+    if (box) box.hidden = true;
+  }
+
+  function reRenderStatuses() {
+    for (const [boxId, entry] of Object.entries(state.statuses)) {
+      const box = document.getElementById(boxId);
+      if (!box || box.hidden) continue;
+      const textId = entry.textId || STATUS_TEXT_ID[boxId];
+      if (!textId) continue;
+      if (entry.mode === 'key') {
+        applyStatusToDom(boxId, textId, t(entry.key, entry.vars), entry.kind);
+      } else if (entry.mode === 'localized') {
+        applyStatusToDom(boxId, textId, state.lang === 'ar' ? entry.msgAr : entry.msgEn, entry.kind);
+      } else {
+        applyStatusToDom(boxId, textId, entry.msg, entry.kind);
+      }
+    }
+  }
+
+  function friendlyErrorKey(err, fallbackKey = 'errFriendlyGeneric') {
+    const raw = String(err || '');
+    console.error('[dukkan-setup error]', raw);
+    if (/path cannot be empty/i.test(raw)) return 'errEmptyPath';
+    if (/launcher was not found|لم يتم العثور على مشغّل دكّان بورت/i.test(raw)) return 'portStatusMissing';
+    if (/update required|min_client_version/i.test(raw)) return 'errFriendlyUpdate';
+    if (/signature|ed25519|tamper|roots_hash/i.test(raw)) return 'errFriendlyManifestSig';
+    if (/currently open|being used by another process|access is denied|os error 32|os error 5/i.test(raw)) {
+      return 'errFriendlyFileLocked';
+    }
+    if (/not enough space|insufficient disk|os error 112|storage full/i.test(raw)) return 'errFriendlyDiskFull';
+    if (
+      /timed out|timeout|dns|connect|network|error sending request|hyper|http error|status 403|status 404|status 502|status 503|rate limit/i.test(
+        raw
+      )
+    ) {
+      return 'errFriendlyNetwork';
+    }
+    return fallbackKey;
+  }
+
+  async function openExternalUrl(url) {
+    try {
+      await invoke('open_external_url', { url });
+    } catch (err) {
+      console.warn('[open_external_url]', err);
+      const [boxId, textId] = activeStatusPair();
+      setStatusKey(boxId, textId, 'errOpenLink', {}, 'error');
+    }
   }
 
   function normalizeArabicDigits(str) {
@@ -335,20 +518,32 @@
   const STRICT_CODE_RE = /DKN[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4})[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4})[\s-]*([ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4})/;
   const LOOSE_CODE_RE = /DKN[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})[\s-]*([A-Z0-9]{4})/;
 
+  function isPlaceholderMatch(match) {
+    return match && match[1] === 'XXXX' && match[2] === 'XXXX' && match[3] === 'XXXX';
+  }
+
+  function findFirstRealDknMatch(cleaned, baseRe) {
+    const globalRe = new RegExp(baseRe.source, 'g');
+    for (const match of cleaned.matchAll(globalRe)) {
+      if (!isPlaceholderMatch(match)) return match;
+    }
+    return null;
+  }
+
   function extractPastedCode(raw) {
     const cleaned = normalizeArabicDigits(raw).toUpperCase();
-    const strict = cleaned.match(STRICT_CODE_RE);
+    const strict = findFirstRealDknMatch(cleaned, STRICT_CODE_RE);
     if (strict) return `DKN-${strict[1]}-${strict[2]}-${strict[3]}`;
-    const loose = cleaned.match(LOOSE_CODE_RE);
+    const loose = findFirstRealDknMatch(cleaned, LOOSE_CODE_RE);
     if (loose) return `DKN-${loose[1]}-${loose[2]}-${loose[3]}`;
     if (/https?:\/\//i.test(cleaned)) return null;
     const trimmed = cleaned.trim();
     if (trimmed.length <= 24 && /^[A-Z0-9\s-]+$/.test(trimmed)) {
       const alnum = trimmed.replace(/[^A-Z0-9]/g, '');
-      if (alnum.length === 12) {
+      if (alnum.length === 12 && alnum !== 'XXXXXXXXXXXX') {
         return `DKN-${alnum.slice(0, 4)}-${alnum.slice(4, 8)}-${alnum.slice(8, 12)}`;
       }
-      if (alnum.length === 15 && alnum.startsWith('DKN')) {
+      if (alnum.length === 15 && alnum.startsWith('DKN') && alnum.slice(3) !== 'XXXXXXXXXXXX') {
         return `DKN-${alnum.slice(3, 7)}-${alnum.slice(7, 11)}-${alnum.slice(11, 15)}`;
       }
     }
@@ -364,7 +559,7 @@
   function formatCodeInput(raw, { isPaste = false } = {}) {
     const cleaned = normalizeArabicDigits(raw).toUpperCase();
     if (isPaste || cleaned.length > 22) {
-      const match = cleaned.match(STRICT_CODE_RE) || cleaned.match(LOOSE_CODE_RE);
+      const match = findFirstRealDknMatch(cleaned, STRICT_CODE_RE) || findFirstRealDknMatch(cleaned, LOOSE_CODE_RE);
       if (match) {
         return `DKN-${match[1]}-${match[2]}-${match[3]}`;
       }
@@ -429,18 +624,17 @@
   async function installVcppRuntime() {
     if (state.busy || state.preflightBusy) return;
     setBusy(true);
-    setStatus('preflight-status', 'preflight-status-text', t('vcppInstalling'), 'info');
+    setStatusKey('preflight-status', 'preflight-status-text', 'vcppInstalling', {}, 'info');
     try {
       const res = await invoke('install_vcpp_runtime');
-      const msg = state.lang === 'ar' ? res.messageAr : res.messageEn;
       const kind = res.ok ? 'ok' : res.cancelled ? 'info' : 'error';
-      setStatus('preflight-status', 'preflight-status-text', msg, kind);
+      setStatusLocalized('preflight-status', 'preflight-status-text', res.messageEn, res.messageAr, kind);
       setBusy(false);
       if (res.ok) {
         await runPreflight({ preserveStatus: true });
       }
     } catch (err) {
-      setStatus('preflight-status', 'preflight-status-text', String(err), 'error');
+      setStatusKey('preflight-status', 'preflight-status-text', friendlyErrorKey(err), {}, 'error');
       setBusy(false);
     }
   }
@@ -448,18 +642,25 @@
   async function runPreflight({ preserveStatus = false } = {}) {
     const seq = ++state.preflightSeq;
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
+    if (!targetDir) {
+      setStatusKey('preflight-status', 'preflight-status-text', 'errEmptyPath', {}, 'error');
+      return;
+    }
     const manifestUrl = document.getElementById('manifest-url-input').value.trim();
     const loading = document.getElementById('preflight-loading');
     const list = document.getElementById('preflight-list');
     const nextBtn = document.getElementById('btn-s3-next');
+    const prevBtn = document.querySelector('[data-screen="3"] [data-prev]');
     const browseBtn = document.getElementById('btn-browse-data-s3');
     const recheckBtn = document.getElementById('btn-recheck');
     const statusBox = document.getElementById('preflight-status');
 
     state.preflightBusy = true;
     syncGameDirInputs(targetDir);
-    if (!preserveStatus && statusBox) statusBox.hidden = true;
+    if (!preserveStatus) clearStatus('preflight-status');
+    else if (statusBox) statusBox.hidden = false;
     if (nextBtn) nextBtn.disabled = true;
+    if (prevBtn) prevBtn.disabled = true;
     if (browseBtn) browseBtn.disabled = true;
     if (recheckBtn) recheckBtn.disabled = true;
     if (loading) loading.hidden = false;
@@ -477,13 +678,14 @@
     } catch (err) {
       if (seq !== state.preflightSeq) return;
       state.preflightOk = false;
-      if (list) list.textContent = String(err);
+      setStatusKey('preflight-status', 'preflight-status-text', friendlyErrorKey(err), {}, 'error');
     } finally {
       if (seq === state.preflightSeq) {
         state.preflightBusy = false;
         if (loading) loading.hidden = true;
-        if (browseBtn) browseBtn.disabled = false;
-        if (recheckBtn) recheckBtn.disabled = false;
+        if (browseBtn) browseBtn.disabled = state.busy;
+        if (recheckBtn) recheckBtn.disabled = state.busy;
+        if (prevBtn) prevBtn.disabled = state.busy;
         if (nextBtn) nextBtn.disabled = state.busy || !state.preflightOk;
       }
     }
@@ -551,35 +753,17 @@
     btn.addEventListener('click', () => goToStep(Number(btn.dataset.prev)));
   });
 
-  document.getElementById('btn-header-site').addEventListener('click', () =>
-    invoke('open_external_url', { url: SITE_URL })
-  );
-  document.getElementById('btn-footer-site').addEventListener('click', () =>
-    invoke('open_external_url', { url: SITE_URL })
-  );
-  document.getElementById('btn-footer-guide').addEventListener('click', () =>
-    invoke('open_external_url', { url: GUIDE_URL })
-  );
-  document.getElementById('btn-footer-whatsapp').addEventListener('click', () =>
-    invoke('open_external_url', { url: WHATSAPP_BASE })
-  );
-  document.getElementById('btn-header-whatsapp').addEventListener('click', () =>
-    invoke('open_external_url', { url: WHATSAPP_BASE })
-  );
-  document.getElementById('btn-smartscreen-welcome').addEventListener('click', () =>
-    invoke('open_external_url', { url: GUIDE_URL })
-  );
-  document.getElementById('btn-finish-guide').addEventListener('click', () =>
-    invoke('open_external_url', { url: GUIDE_URL })
-  );
-  document.getElementById('btn-finish-whatsapp').addEventListener('click', () =>
-    invoke('open_external_url', { url: WHATSAPP_BASE })
-  );
-  document.getElementById('btn-data-whatsapp').addEventListener('click', () =>
-    invoke('open_external_url', { url: WHATSAPP_BASE })
-  );
+  document.getElementById('btn-header-site').addEventListener('click', () => openExternalUrl(SITE_URL));
+  document.getElementById('btn-footer-site').addEventListener('click', () => openExternalUrl(SITE_URL));
+  document.getElementById('btn-footer-guide').addEventListener('click', () => openExternalUrl(GUIDE_URL));
+  document.getElementById('btn-footer-whatsapp').addEventListener('click', () => openExternalUrl(WHATSAPP_BASE));
+  document.getElementById('btn-header-whatsapp').addEventListener('click', () => openExternalUrl(WHATSAPP_BASE));
+  document.getElementById('btn-smartscreen-welcome').addEventListener('click', () => openExternalUrl(GUIDE_URL));
+  document.getElementById('btn-finish-guide').addEventListener('click', () => openExternalUrl(GUIDE_URL));
+  document.getElementById('btn-finish-whatsapp').addEventListener('click', () => openExternalUrl(WHATSAPP_BASE));
+  document.getElementById('btn-data-whatsapp').addEventListener('click', () => openExternalUrl(WHATSAPP_BASE));
   document.getElementById('btn-data-update-setup').addEventListener('click', () =>
-    invoke('open_external_url', { url: SETUP_LATEST_DOWNLOAD_URL })
+    openExternalUrl(SETUP_LATEST_DOWNLOAD_URL)
   );
 
   const codeInput = document.getElementById('activation-code-input');
@@ -592,17 +776,31 @@
     const pasted = e.clipboardData?.getData('text');
     if (!pasted) return;
     e.preventDefault();
-    const formatted = formatCodeInput(pasted, { isPaste: true });
-    codeInput.value = formatted;
-    updateCodeInputHint(formatted);
+    const extracted = extractPastedCode(pasted);
+    if (extracted) {
+      codeInput.value = extracted;
+      updateCodeInputHint(extracted);
+      clearStatus('activation-status');
+      return;
+    }
+    const trimmed = normalizeArabicDigits(pasted).trim();
+    if (trimmed.length <= 20 && /^[A-Za-z0-9\s-]+$/.test(trimmed) && !/\s/.test(trimmed)) {
+      const formatted = formatCodeInput(trimmed, { isPaste: false });
+      codeInput.value = formatted;
+      updateCodeInputHint(formatted);
+      clearStatus('activation-status');
+    } else {
+      setStatusKey('activation-status', 'activation-status-text', 'pasteNoCode', {}, 'info');
+    }
   });
 
   document.getElementById('btn-paste-code').addEventListener('click', async () => {
     if (state.busy) return;
     try {
-      // Native Win32 clipboard read first — zero WebView2 permission popup!
-      let clip = await invoke('read_clipboard_text');
-      if (!clip && navigator.clipboard?.readText) {
+      // Native Win32 clipboard read first — zero WebView2 permission popup when empty or image-only!
+      const clipRes = await invoke('read_clipboard_text');
+      let clip = clipRes?.text ?? null;
+      if ((!clipRes || clipRes.ok === false) && navigator.clipboard?.readText) {
         clip = await navigator.clipboard.readText();
       }
       if (clip) {
@@ -610,17 +808,18 @@
         if (extracted) {
           codeInput.value = extracted;
           updateCodeInputHint(extracted);
+          clearStatus('activation-status');
           codeInput.focus();
         } else {
-          setStatus('activation-status', 'activation-status-text', t('pasteNoCode'), 'info');
+          setStatusKey('activation-status', 'activation-status-text', 'pasteNoCode', {}, 'info');
           codeInput.focus();
         }
       } else {
-        setStatus('activation-status', 'activation-status-text', t('pasteEmpty'), 'info');
+        setStatusKey('activation-status', 'activation-status-text', 'pasteEmpty', {}, 'info');
         codeInput.focus();
       }
     } catch {
-      setStatus('activation-status', 'activation-status-text', t('pasteFailed'), 'info');
+      setStatusKey('activation-status', 'activation-status-text', 'pasteFailed', {}, 'info');
       codeInput.focus();
     }
   });
@@ -644,11 +843,9 @@
     inlineNext.hidden = true;
     try {
       const res = await invoke('activate_code', {
-        code: codeInput.value,
-        apiBase: null
+        code: codeInput.value
       });
-      const msg = state.lang === 'ar' ? res.messageAr : res.messageEn;
-      setStatus('activation-status', 'activation-status-text', msg, res.ok ? 'ok' : 'error');
+      setStatusLocalized('activation-status', 'activation-status-text', res.messageEn, res.messageAr, res.ok ? 'ok' : 'error');
       if (res.ok) {
         state.activated = true;
         codeInput.setAttribute('aria-invalid', 'false');
@@ -658,11 +855,11 @@
         codeInput.setAttribute('aria-invalid', 'true');
         if (res.whatsappUrl) {
           waBtn.hidden = false;
-          waBtn.onclick = () => invoke('open_external_url', { url: res.whatsappUrl });
+          waBtn.onclick = () => openExternalUrl(res.whatsappUrl);
         }
       }
     } catch (err) {
-      setStatus('activation-status', 'activation-status-text', String(err), 'error');
+      setStatusKey('activation-status', 'activation-status-text', friendlyErrorKey(err), {}, 'error');
     } finally {
       setBusy(false);
       if (state.activated && !inlineNext.hidden) {
@@ -689,16 +886,28 @@
     if (picked) {
       document.getElementById('port-install-dir').value = picked;
       state.portDir = picked;
+      state.portInstalled = false;
+      renderPortInstalledUi();
+      await refreshPortInstalled(picked);
     }
   });
   document.getElementById('port-install-dir').addEventListener('input', (e) => {
-    state.portDir = e.target.value.trim();
+    const dir = e.target.value.trim();
+    state.portDir = dir;
+    state.portInstalled = false;
+    renderPortInstalledUi();
+    refreshPortInstalled(dir);
   });
 
   document.getElementById('btn-install-port').addEventListener('click', async () => {
     if (state.busy) return;
-    setBusy(true);
     const installDir = document.getElementById('port-install-dir').value.trim();
+    if (!installDir) {
+      setStatusKey('port-status', 'port-status-text', 'errEmptyPath', {}, 'error');
+      document.getElementById('port-install-dir')?.focus();
+      return;
+    }
+    setBusy(true);
     state.portDir = installDir;
     setProgress('port-progress-bar', null);
     setPortProgressStage('stageFetchingRelease');
@@ -713,12 +922,7 @@
       });
       state.portInstalled = true;
       renderPortInstalledUi();
-      setStatus(
-        'port-status',
-        'port-status-text',
-        t('portInstalledOk', { version: res.version }),
-        'ok'
-      );
+      setStatusKey('port-status', 'port-status-text', 'portInstalledOk', { version: res.version }, 'ok');
       setProgress('port-progress-bar', 100);
       setPortProgressStage('stageDone');
       document.getElementById('port-progress-pct').textContent = '100%';
@@ -726,7 +930,7 @@
       setProgress('port-progress-bar', 0);
       setPortProgressStage('readyLabel');
       document.getElementById('port-progress-pct').textContent = '0%';
-      setStatus('port-status', 'port-status-text', String(err), 'error');
+      setStatusKey('port-status', 'port-status-text', friendlyErrorKey(err), {}, 'error');
     } finally {
       setBusy(false);
       if (state.portInstalled) {
@@ -738,29 +942,30 @@
   document.getElementById('btn-check-manifest').addEventListener('click', async () => {
     if (state.busy) return;
     const url = document.getElementById('manifest-url-input').value.trim();
-    const out = document.getElementById('manifest-summary');
+    if (!url) {
+      state.manifestInfo = null;
+      state.manifestErrorKey = 'errEmptyPath';
+      renderManifestSummary();
+      return;
+    }
     setBusy(true);
     try {
       const info = await invoke('fetch_manifest_info', { manifestUrl: url });
-      const gb = (info.totalBytes / 1024 ** 3).toFixed(2);
-      out.textContent = t('manifestSummary', {
-        version: info.dataVersion,
-        files: info.fileCount,
-        critical: info.criticalCount,
-        gb
-      });
+      state.manifestInfo = info;
+      state.manifestErrorKey = null;
+      renderManifestSummary();
       if (info.updateRequired) {
-        showDataOutcome(
+        showDataOutcomeKey(
           false,
-          t('setupUpdateRequired', {
-            current: state.setupVersion,
-            required: info.minClientVersion
-          }),
+          'setupUpdateRequired',
+          { current: state.setupVersion, required: info.minClientVersion },
           { offerUpdate: true, resetReady: false }
         );
       }
     } catch (err) {
-      out.textContent = String(err);
+      state.manifestInfo = null;
+      state.manifestErrorKey = friendlyErrorKey(err);
+      renderManifestSummary();
     } finally {
       setBusy(false);
     }
@@ -770,13 +975,10 @@
     if (state.dataReady) goToStep(6);
   });
 
-  function showDataOutcome(
+  function applyDataOutcomeChrome(
     ok,
-    msg,
-    { offerHelp = false, infoOnly = false, resetReady = true, offerUpdate = false } = {}
+    { offerHelp = false, offerUpdate = false, resetReady = true } = {}
   ) {
-    const kind = ok ? 'ok' : infoOnly ? 'info' : 'error';
-    setStatus('data-status', 'data-status-text', msg, kind);
     const inlineNext = document.getElementById('btn-data-continue-inline');
     const updateBtn = document.getElementById('btn-data-update-setup');
     const waBtn = document.getElementById('btn-data-whatsapp');
@@ -806,10 +1008,27 @@
     }
   }
 
+  function showDataOutcomeLocalized(ok, msgEn, msgAr, opts = {}) {
+    const kind = ok ? 'ok' : opts.infoOnly ? 'info' : 'error';
+    setStatusLocalized('data-status', 'data-status-text', msgEn, msgAr, kind);
+    applyDataOutcomeChrome(ok, opts);
+  }
+
+  function showDataOutcomeKey(ok, key, vars = {}, opts = {}) {
+    const kind = ok ? 'ok' : opts.infoOnly ? 'info' : 'error';
+    setStatusKey('data-status', 'data-status-text', key, vars, kind);
+    applyDataOutcomeChrome(ok, opts);
+  }
+
   async function runDownload(mode) {
     if (state.busy) return;
     const url = document.getElementById('manifest-url-input').value.trim();
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
+    if (!url || !targetDir) {
+      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
+      return;
+    }
+    state.lastDownloadMode = mode;
     const btnFull = document.getElementById('btn-start-full');
     setBusy(true, { cancellable: true });
     startDataProgress('startingDownload');
@@ -817,14 +1036,13 @@
       const out = await invoke('start_game_download', {
         manifestUrl: url,
         targetDir,
-        mode,
-        apiBase: null
+        mode
       });
-      const msg = state.lang === 'ar' ? out.messageAr : out.messageEn;
       const ok = out.status === 'completed' || out.status === 'selective_completed';
+      const paused = out.status === 'paused_aborted' || out.status === 'paused_disk_full';
       const pausedByUser = out.status === 'paused_aborted';
       const needsUpdate = out.status === 'update_required';
-      if (pausedByUser || out.status === 'paused_disk_full') {
+      if (paused) {
         state.downloadPaused = true;
         btnFull.textContent = t('btnResumeDownload');
       } else if (ok) {
@@ -838,8 +1056,8 @@
       if (ok) {
         syncGameDirInputs(targetDir);
       }
-      finalizeDataProgress(ok);
-      showDataOutcome(ok, msg, {
+      finalizeDataProgress(ok ? 'completed' : paused ? 'paused' : 'reset');
+      showDataOutcomeLocalized(ok, out.messageEn, out.messageAr, {
         offerUpdate: needsUpdate,
         offerHelp: !ok && !pausedByUser && !needsUpdate,
         infoOnly: pausedByUser
@@ -847,42 +1065,52 @@
     } catch (err) {
       const adv = document.getElementById('advanced-download-tools');
       if (adv) adv.open = true;
-      finalizeDataProgress(false);
-      showDataOutcome(false, String(err), { offerHelp: true });
+      finalizeDataProgress('reset');
+      showDataOutcomeKey(false, friendlyErrorKey(err), {}, { offerHelp: true });
     } finally {
       setBusy(false);
     }
   }
 
-  document.getElementById('btn-start-full').addEventListener('click', () => runDownload('full'));
+  document.getElementById('btn-start-full').addEventListener('click', () => {
+    runDownload(state.downloadPaused ? state.lastDownloadMode : 'full');
+  });
   document.getElementById('btn-start-critical').addEventListener('click', () => runDownload('critical'));
-  document.getElementById('btn-pause-download').addEventListener('click', () => invoke('cancel_game_download'));
+  document.getElementById('btn-pause-download').addEventListener('click', () => {
+    const btnPause = document.getElementById('btn-pause-download');
+    if (btnPause) btnPause.disabled = true;
+    setDataProgressLabel('pausingLabel');
+    invoke('cancel_game_download').catch(() => {});
+  });
 
   document.getElementById('btn-repair-data').addEventListener('click', async () => {
     if (state.busy) return;
     const url = document.getElementById('manifest-url-input').value.trim();
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
+    if (!url || !targetDir) {
+      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
+      return;
+    }
     setBusy(true, { cancellable: true });
     startDataProgress('checkingFolder');
     try {
       const rep = await invoke('verify_or_repair_data', {
         manifestUrl: url,
         targetDir,
-        refetchMissing: true,
-        apiBase: null
+        refetchMissing: true
       });
       const cancelled = Boolean(rep.cancelled);
       const needsUpdate = Boolean(rep.updateRequired);
       if (rep.ok) syncGameDirInputs(targetDir);
-      finalizeDataProgress(Boolean(rep.ok));
-      showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, {
+      finalizeDataProgress(rep.ok ? 'completed' : cancelled ? 'paused' : 'reset');
+      showDataOutcomeLocalized(rep.ok, rep.messageEn, rep.messageAr, {
         offerUpdate: needsUpdate,
         offerHelp: !rep.ok && !cancelled && !needsUpdate,
         infoOnly: cancelled
       });
     } catch (err) {
-      finalizeDataProgress(false);
-      showDataOutcome(false, String(err), { offerHelp: true });
+      finalizeDataProgress('reset');
+      showDataOutcomeKey(false, friendlyErrorKey(err), {}, { offerHelp: true });
     } finally {
       setBusy(false);
     }
@@ -890,6 +1118,11 @@
 
   document.getElementById('btn-export-checklist').addEventListener('click', async () => {
     if (state.busy || state.dialogOpen) return;
+    const url = document.getElementById('manifest-url-input').value.trim();
+    if (!url) {
+      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
+      return;
+    }
     state.dialogOpen = true;
     let destPath = null;
     try {
@@ -900,7 +1133,6 @@
     if (!destPath || state.busy) return;
     setBusy(true);
     try {
-      const url = document.getElementById('manifest-url-input').value.trim();
       const saved = await invoke('export_checklist', { manifestUrl: url, destPath });
       const inlineNext = document.getElementById('btn-data-continue-inline');
       const updateBtn = document.getElementById('btn-data-update-setup');
@@ -908,7 +1140,7 @@
       if (inlineNext) inlineNext.hidden = !state.dataReady;
       if (updateBtn) updateBtn.hidden = true;
       if (waBtn) waBtn.hidden = true;
-      setStatus('data-status', 'data-status-text', saved, 'ok');
+      setStatusKey('data-status', 'data-status-text', 'checklistSaved', { path: saved }, 'ok');
     } catch (err) {
       const inlineNext = document.getElementById('btn-data-continue-inline');
       const updateBtn = document.getElementById('btn-data-update-setup');
@@ -916,7 +1148,7 @@
       if (inlineNext) inlineNext.hidden = true;
       if (updateBtn) updateBtn.hidden = true;
       if (waBtn) waBtn.hidden = false;
-      setStatus('data-status', 'data-status-text', String(err), 'error');
+      setStatusKey('data-status', 'data-status-text', friendlyErrorKey(err), {}, 'error');
     } finally {
       setBusy(false);
     }
@@ -925,6 +1157,10 @@
   async function importOffline(bundleDir) {
     if (state.busy) return;
     const targetDir = document.getElementById('preflight-data-dir').value.trim();
+    if (!bundleDir || !targetDir) {
+      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
+      return;
+    }
     setBusy(true, { cancellable: true });
     startDataProgress('startingImport');
     try {
@@ -932,15 +1168,15 @@
       const cancelled = Boolean(rep.cancelled);
       const needsUpdate = Boolean(rep.updateRequired);
       if (rep.ok) syncGameDirInputs(targetDir);
-      finalizeDataProgress(Boolean(rep.ok));
-      showDataOutcome(rep.ok, state.lang === 'ar' ? rep.messageAr : rep.messageEn, {
+      finalizeDataProgress(rep.ok ? 'completed' : cancelled ? 'paused' : 'reset');
+      showDataOutcomeLocalized(rep.ok, rep.messageEn, rep.messageAr, {
         offerUpdate: needsUpdate,
         offerHelp: !rep.ok && !cancelled && !needsUpdate,
         infoOnly: cancelled
       });
     } catch (err) {
-      finalizeDataProgress(false);
-      showDataOutcome(false, String(err), { offerHelp: true });
+      finalizeDataProgress('reset');
+      showDataOutcomeKey(false, friendlyErrorKey(err), {}, { offerHelp: true });
     } finally {
       setBusy(false);
     }
@@ -966,6 +1202,11 @@
   document.getElementById('btn-use-existing').addEventListener('click', async () => {
     if (state.busy) return;
     const targetDir = document.getElementById('existing-folder-input').value.trim();
+    if (!targetDir) {
+      showDataOutcomeKey(false, 'errEmptyPath', {}, { resetReady: false });
+      document.getElementById('existing-folder-input')?.focus();
+      return;
+    }
     const manifestUrl = document.getElementById('manifest-url-input').value.trim();
     setBusy(true, { cancellable: true });
     startDataProgress('checkingFolder');
@@ -977,22 +1218,22 @@
       const cancelled = Boolean(res.cancelled);
       if (res.ok) {
         syncGameDirInputs(res.path);
-        finalizeDataProgress(Boolean(res.verified));
+        finalizeDataProgress(res.verified ? 'completed' : 'reset');
       } else {
-        finalizeDataProgress(false);
+        finalizeDataProgress(cancelled ? 'paused' : 'reset');
         if (!cancelled && res.verified?.verifiedOk > 0) {
           syncGameDirInputs(res.path);
           const adv = document.getElementById('advanced-download-tools');
           if (adv) adv.open = true;
         }
       }
-      showDataOutcome(res.ok, state.lang === 'ar' ? res.messageAr : res.messageEn, {
+      showDataOutcomeLocalized(res.ok, res.messageEn, res.messageAr, {
         offerHelp: !res.ok && !cancelled,
         infoOnly: cancelled
       });
     } catch (err) {
-      finalizeDataProgress(false);
-      showDataOutcome(false, String(err), { offerHelp: true });
+      finalizeDataProgress('reset');
+      showDataOutcomeKey(false, friendlyErrorKey(err), {}, { offerHelp: true });
     } finally {
       setBusy(false);
     }
@@ -1002,7 +1243,7 @@
     const btn = document.getElementById('btn-launch-port');
     if (btn.disabled) return;
     btn.disabled = true;
-    setStatus('finish-status', 'finish-status-text', t('launchingPort'), 'ok');
+    setStatusKey('finish-status', 'finish-status-text', 'launchingPort', {}, 'ok');
     try {
       await invoke('finalize_port_config', {
         language: state.lang,
@@ -1010,13 +1251,13 @@
         launchNow: true,
         portDir: state.portDir || null
       });
-      setStatus('finish-status', 'finish-status-text', t('portLaunchedOk'), 'ok');
+      setStatusKey('finish-status', 'finish-status-text', 'portLaunchedOk', {}, 'ok');
       setTimeout(() => {
         btn.disabled = false;
       }, 2500);
     } catch (err) {
       btn.disabled = false;
-      setStatus('finish-status', 'finish-status-text', String(err), 'error');
+      setStatusKey('finish-status', 'finish-status-text', friendlyErrorKey(err), {}, 'error');
     }
   });
 
@@ -1069,5 +1310,18 @@
     }
   });
 
-  bootstrap();
+  bootstrap().catch((err) => {
+    console.error('[dukkan-setup bootstrap]', err);
+    const hasLocales = Boolean(state.locales?.en?.errBootstrap);
+    if (hasLocales) {
+      setStatusKey('welcome-status', 'welcome-status-text', 'errBootstrap', {}, 'error');
+    } else {
+      applyStatusToDom(
+        'welcome-status',
+        'welcome-status-text',
+        'Setup could not finish loading cleanly. Please reopen DukkanSetup.exe.',
+        'error'
+      );
+    }
+  });
 })();

@@ -112,6 +112,37 @@ async function saveHashCache(absCachePath, cache) {
   await rename(tmpPath, absCachePath);
 }
 
+export function globToRegex(pattern) {
+  const escaped = String(pattern || '')
+    .replaceAll('\\', '/')
+    .trim()
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`, 'i');
+}
+
+export function createExcludeMatcher(excludeNames = []) {
+  const exact = new Set();
+  const globs = [];
+  for (const raw of excludeNames) {
+    const clean = String(raw || '').replaceAll('\\', '/').trim();
+    if (!clean) continue;
+    if (clean.includes('*') || clean.includes('?')) {
+      globs.push(globToRegex(clean));
+    } else {
+      exact.add(clean);
+    }
+  }
+  return (name, relPosix = null) => {
+    if (exact.has(name) || (relPosix && exact.has(relPosix))) return true;
+    for (const rx of globs) {
+      if (rx.test(name) || (relPosix && rx.test(relPosix))) return true;
+    }
+    return false;
+  };
+}
+
 export async function scanDataDirectory(
   rootDir,
   { optionalPrefixes = [], excludeNames = [], hashCachePath = null, onProgress = null } = {}
@@ -125,14 +156,14 @@ export async function scanDataDirectory(
   const normalizedOptional = optionalPrefixes
     .map((p) => String(p || '').replaceAll('\\', '/').replace(/^\/+/, ''))
     .filter(Boolean);
-  const normalizedExcludes = excludeNames.map((n) => String(n || '').replaceAll('\\', '/').trim()).filter(Boolean);
-  const ignored = new Set(['data-manifest.json', 'data-manifest.json.sig', '.quarantine', 'download-state.json', ...normalizedExcludes]);
+  const ignored = new Set(['data-manifest.json', 'data-manifest.json.sig', '.quarantine', 'download-state.json']);
+  const matchesExclude = createExcludeMatcher(excludeNames);
   const rawEntries = [];
 
   async function walk(currentDir) {
     const entries = await readdir(currentDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (ignored.has(entry.name) || entry.name.endsWith('.part')) {
+      if (ignored.has(entry.name) || entry.name.endsWith('.part') || matchesExclude(entry.name)) {
         continue;
       }
       const fullPath = resolve(currentDir, entry.name);
@@ -145,7 +176,7 @@ export async function scanDataDirectory(
       }
       const relNative = relative(absRoot, fullPath);
       const relPosix = relNative.split(sep).join('/');
-      if (ignored.has(relPosix)) {
+      if (ignored.has(relPosix) || matchesExclude(entry.name, relPosix)) {
         continue;
       }
       validateRelativePath(relPosix);
@@ -396,17 +427,9 @@ export function verifyManifest(manifest, publicKeyRawOrHexOrPem) {
   if (expectedTotal !== manifest.totalBytes) {
     throw new Error(`Manifest totalBytes mismatch: declared ${manifest.totalBytes}, measured ${expectedTotal}`);
   }
-  if (typeof manifest.files[0].critical !== 'boolean') {
-    for (const file of manifest.files) {
-      if (typeof file.critical !== 'boolean') {
-        throw new Error(`File ${file.path} missing boolean critical flag`);
-      }
-    }
-  } else {
-    for (const file of manifest.files) {
-      if (typeof file.critical !== 'boolean') {
-        throw new Error(`File ${file.path} missing boolean critical flag`);
-      }
+  for (const file of manifest.files) {
+    if (typeof file.critical !== 'boolean') {
+      throw new Error(`File ${file.path} missing boolean critical flag`);
     }
   }
 

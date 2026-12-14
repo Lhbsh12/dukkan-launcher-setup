@@ -16,18 +16,18 @@
         <div class="brand-text-col">
           <strong data-i18n="appTitle">Dukkan Port Setup</strong>
           <div class="brand-meta-row">
-            <span class="version-pill" id="setup-version-badge">v1.1.5</span>
+            <span class="version-pill" id="setup-version-badge">v1.1.6</span>
             <button type="button" class="brand-site-link" id="btn-header-site" dir="ltr" data-i18n="siteLinkLabel">dukkangames.com ↗</button>
           </div>
         </div>
       </div>
 
       <div class="header-tools">
-        <nav class="step-pills" id="step-pills" aria-label="Setup steps"></nav>
+        <ol class="step-pills" id="step-pills" aria-label="Setup steps"></ol>
         <button type="button" class="btn btn-whatsapp btn-sm" id="btn-header-whatsapp" data-i18n="headerHelp">WhatsApp Help ↗</button>
-        <div class="lang-switch" role="group" aria-label="Language selector">
-          <button type="button" class="lang-btn" data-lang="en">EN</button>
-          <button type="button" class="lang-btn" data-lang="ar" lang="ar">العربية</button>
+        <div class="lang-switch" id="lang-switch-group" role="group" aria-label="Language selector">
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
+          <button type="button" class="lang-btn" data-lang="ar" lang="ar" aria-pressed="false">العربية</button>
         </div>
       </div>
     </header>
@@ -36,15 +36,15 @@
       <!-- Screen 1: Language & Welcome -->
       <section class="screen-card" data-screen="1">
         <div class="eyebrow" data-i18n="s1Eyebrow">Step 1 of 6</div>
-        <h1 data-i18n="s1Title">Welcome to Dukkan Games</h1>
+        <h1 tabindex="-1" data-i18n="s1Title">Welcome to Dukkan Games</h1>
         <p class="lead" data-i18n="s1Lead">We will set up Dukkan Port and your game files in a few easy clicks. Choose your language to begin:</p>
 
         <div class="choice-grid">
-          <button type="button" class="choice-card" id="welcome-lang-ar">
+          <button type="button" class="choice-card" id="welcome-lang-ar" lang="ar" dir="rtl" aria-pressed="false">
             <strong>العربية</strong>
             <span>واجهة عربية سهلة وواضحة خطوة بخطوة</span>
           </button>
-          <button type="button" class="choice-card" id="welcome-lang-en">
+          <button type="button" class="choice-card" id="welcome-lang-en" lang="en" dir="ltr" aria-pressed="true">
             <strong>English</strong>
             <span>Simple step-by-step English setup</span>
           </button>
@@ -61,6 +61,10 @@
           <button type="button" class="link-btn" id="btn-smartscreen-welcome" data-i18n="openSmartScreenGuide">Setup &amp; SmartScreen Guide ↗</button>
         </div>
 
+        <div class="status-box" id="welcome-status" role="status" aria-live="polite" hidden>
+          <p id="welcome-status-text"></p>
+        </div>
+
         <div class="screen-actions">
           <span></span>
           <button type="button" class="btn btn-primary btn-lg" data-next="2" data-i18n="btnStart">Start Setup</button>
@@ -70,7 +74,7 @@
       <!-- Screen 2: 1-PC Activation Code -->
       <section class="screen-card" data-screen="2" hidden>
         <div class="eyebrow" data-i18n="s2Eyebrow">Step 2 of 6</div>
-        <h1 data-i18n="s2Title">Enter Your Activation Code</h1>
+        <h1 tabindex="-1" data-i18n="s2Title">Enter Your Activation Code</h1>
         <p class="lead" data-i18n="s2Lead">Paste the code you received from Dukkan on WhatsApp or your order page. Each code works on 1 PC (and can always be reused on this same PC).</p>
 
         <div class="banner banner-success" id="cached-activation-banner" hidden>
@@ -88,7 +92,7 @@
             <button type="button" class="btn btn-muted" id="btn-paste-code" data-i18n="btnPasteCode">Paste Code</button>
             <button type="submit" class="btn btn-primary" id="btn-activate" data-i18n="btnActivate">Activate</button>
           </div>
-          <p class="hint" id="activation-code-hint" data-i18n="codeHint">Tip: You can copy the whole WhatsApp message and click Paste — we extract the code automatically.</p>
+          <p class="hint" id="activation-code-hint" aria-live="polite" data-i18n="codeHint">Tip: You can copy the whole WhatsApp message and click Paste — we extract the code automatically.</p>
         </form>
 
         <div class="status-box" id="activation-status" role="status" aria-live="polite" hidden>
@@ -108,7 +112,7 @@
       <!-- Screen 3: System Check / Pre-flight -->
       <section class="screen-card" data-screen="3" hidden>
         <div class="eyebrow" data-i18n="s3Eyebrow">Step 3 of 6</div>
-        <h1 data-i18n="s3Title">Quick PC &amp; Space Check</h1>
+        <h1 tabindex="-1" data-i18n="s3Title">Quick PC &amp; Space Check</h1>
         <p class="lead" data-i18n="s3Lead">We are checking your Windows PC and making sure your chosen drive has enough space.</p>
 
         <div class="drive-summary-box">
@@ -123,11 +127,11 @@
           <input id="preflight-data-dir" type="hidden">
         </div>
 
-        <div id="preflight-loading" class="info-banner" hidden>
+        <div id="preflight-loading" class="info-banner" role="status" aria-live="polite" hidden>
           <p data-i18n="preflightChecking">Checking your PC…</p>
         </div>
 
-        <div id="preflight-list" class="check-list" role="status" aria-live="polite"></div>
+        <div id="preflight-list" class="check-list"></div>
 
         <div class="status-box" id="preflight-status" role="status" aria-live="polite" hidden>
           <p id="preflight-status-text"></p>
@@ -142,7 +146,7 @@
       <!-- Screen 4: Install / Update Dukkan Port -->
       <section class="screen-card" data-screen="4" hidden>
         <div class="eyebrow" data-i18n="s4Eyebrow">Step 4 of 6</div>
-        <h1 data-i18n="s4Title">Install Dukkan Port</h1>
+        <h1 tabindex="-1" data-i18n="s4Title">Install Dukkan Port</h1>
         <p class="lead" data-i18n="s4Lead">Click the button below to automatically download and install the Dukkan Port launcher and add a shortcut to your Desktop.</p>
 
         <div class="banner banner-success" id="port-already-banner" hidden>
@@ -193,7 +197,7 @@
       <!-- Screen 5: Get Your Game Data (Component D) -->
       <section class="screen-card" data-screen="5" hidden>
         <div class="eyebrow" data-i18n="s5Eyebrow">Step 5 of 6</div>
-        <h1 data-i18n="s5Title">Get Your Game Files</h1>
+        <h1 tabindex="-1" data-i18n="s5Title">Get Your Game Files</h1>
         <p class="lead" data-i18n="s5Lead">Choose one of the two options below. Most customers should click Download Automatically.</p>
 
         <div class="banner banner-info" id="offline-bundle-banner" hidden>
@@ -280,7 +284,7 @@
       <!-- Screen 6: Finish -->
       <section class="screen-card" data-screen="6" hidden>
         <div class="eyebrow" data-i18n="s6Eyebrow">Step 6 of 6</div>
-        <h1 data-i18n="s6Title">All Done — You're Ready to Play!</h1>
+        <h1 tabindex="-1" data-i18n="s6Title">All Done — You're Ready to Play!</h1>
         <p class="lead" data-i18n="s6Lead">Everything is saved automatically. Next time you want to play, simply double-click the Dukkan Port icon on your Desktop.</p>
 
         <div class="finish-hero-cta">
