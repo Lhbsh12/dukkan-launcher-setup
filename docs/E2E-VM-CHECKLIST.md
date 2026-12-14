@@ -20,18 +20,19 @@ Because the development workstation does not have a local VM hypervisor (`Hyper-
    - Verify SHA-256 matches `https://dukkangames.com/launcher-guide.html`.
    - Click **More info → Run anyway** (or **معلومات إضافية ← التشغيل على أي حال**) if Authenticode is not yet enabled.
    - Switch between **العربية (RTL)** and **English (LTR)**; confirm immediate layout mirror and clean Arabic typography.
-2. **1-PC Activation & Same-PC Retry (Screen 2)**
-   - Enter a minted `DKN-…` code on VM #1 -> confirm green activation status.
-   - Close and relaunch `DukkanGamesLauncher.exe` -> verify cached activation fast-continue, and re-submitting the same code succeeds cleanly (`retry: true`).
-3. **Dual-PC 409 Block & Supervisor Reset**
-   - Clone or launch VM #2 (distinct `MachineGuid`/SMBIOS UUID) with the same code -> confirm **409 bound-to-other-PC** bilingual error and **WhatsApp Support** button containing only the 8-char `DKN-XXXX` prefix.
-   - In `dukkangames.com/orders`, click **Reset PC Binding** -> re-try on VM #2 -> confirm activation succeeds.
-4. **System Check & FAT32 Test (Screen 3)**
+2. **PC Check & SSD Drive Selection + FAT32 / HDD Block (Screen 2)**
+   - Confirm an internal NTFS SSD is marked **Recommended SSD** and mechanical HDDs show **HDD · SSD Required** and are blocked from proceeding.
    - Create and mount a small FAT32 VHDX in elevated PowerShell on the VM:
      ```powershell
      New-VHD -Path C:\fat32-test.vhdx -SizeBytes 100MB -Dynamic | Mount-VHD -Passthru | Initialize-Disk -PartitionStyle MBR -PassThru | New-Partition -AssignDriveLetter -UseMaximumSize | Format-Volume -FileSystem FAT32 -Confirm:$false
      ```
-   - Point Screen 3's target folder to that FAT32 drive -> confirm red FAT32 4 GB rejection message blocks proceeding until switched back to an NTFS folder.
+   - Point Screen 2's target folder to that FAT32 drive (and to an HDD if attached) -> confirm red blocking banner prevents proceeding until switched back to an eligible NTFS SSD.
+3. **1-PC Activation & Same-PC Retry (Screen 3)**
+   - Enter a minted `DKN-…` code on VM #1 -> confirm green activation status and advance to Step 4.
+   - Close and relaunch `DukkanGamesLauncher.exe` -> verify cached activation fast-continue, and re-submitting the same code succeeds cleanly (`retry: true`).
+4. **Dual-PC 409 Block & Supervisor Reset**
+   - Clone or launch VM #2 (distinct `MachineGuid`/SMBIOS UUID) with the same code -> confirm **409 bound-to-other-PC** bilingual error and **WhatsApp Support** button containing only the 8-char `DKN-XXXX` prefix.
+   - In `dukkangames.com/orders`, click **Reset PC** -> re-try on VM #2 -> confirm activation succeeds.
 5. **Verified DukkanGames Port Install & Bilingual Boot (Step 5)**
    - Run Step 5 -> confirm `DukkanGamesPort.exe` + `DukkanGamesEngine.exe` + `launcher-config.json` extract cleanly to `<Drive>\GTA 6\DukkanGames Port`, `%LocalAppData%\DukkanGames\Port\config.json` saves `gamePath` (`<Drive>\GTA 6\Game Files`), and `DukkanGames Port.lnk` Desktop / Start Menu shortcuts work.
 6. **Hardened Data Download, Resume & Mirror Failover (Step 4)**

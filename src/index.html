@@ -12,7 +12,7 @@
         <div class="titlebar-left" data-tauri-drag-region>
           <img class="titlebar-logo" src="assets/logo.png" alt="" aria-hidden="true" />
           <span class="titlebar-title" data-tauri-drag-region>DukkanGames Setup</span>
-          <span class="version-pill" id="versionPill">v2.1.1</span>
+          <span class="version-pill" id="versionPill">v2.2.0</span>
         </div>
         <div class="titlebar-actions">
           <button type="button" class="pill-btn" id="btnSetupUpdate" hidden>
@@ -56,11 +56,11 @@
             </li>
             <li class="rail-step" data-step="2">
               <span class="step-dot">2</span>
-              <span class="step-label" id="lblStep2">Activation Code</span>
+              <span class="step-label" id="lblStep2">PC Check &amp; Drive</span>
             </li>
             <li class="rail-step" data-step="3">
               <span class="step-dot">3</span>
-              <span class="step-label" id="lblStep3">PC Check &amp; Drive</span>
+              <span class="step-label" id="lblStep3">Activation Code</span>
             </li>
             <li class="rail-step" data-step="4">
               <span class="step-dot">4</span>
@@ -105,42 +105,19 @@
             </div>
           </section>
 
-          <!-- STEP 2: Activation Code -->
+          <!-- STEP 2: PC Check & Clickable SSD Drive Cards -->
           <section class="step-pane" id="step-2" aria-labelledby="s2Title" hidden>
-            <div class="pane-head">
-              <span class="kicker" id="s2Kicker">STEP 2 OF 5</span>
-              <h1 id="s2Title">Enter Your Activation Code</h1>
-              <p class="lead" id="s2Lead">Paste the DKN code from your Dukkan Games order or WhatsApp.</p>
-            </div>
-            <div class="glass-card">
-              <label class="field-label" for="inputCode" id="lblCode">Activation Code</label>
-              <div class="input-row">
-                <input type="text" id="inputCode" class="code-input" placeholder="DKN-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" />
-                <button type="button" class="btn btn-ghost" id="btnPasteCode">Paste</button>
-              </div>
-              <div class="status-banner" id="activationStatus" hidden></div>
-              <button type="button" class="btn btn-ghost btn-sm" id="btnCodeWhatsApp" hidden>Contact WhatsApp Support ↗</button>
-            </div>
-            <div class="pane-spacer"></div>
-            <div class="pane-footer between">
-              <button type="button" class="btn btn-ghost" id="btnBack2">← Back</button>
-              <button type="button" class="btn btn-primary btn-lg" id="btnActivate">Activate &amp; Continue →</button>
-            </div>
-          </section>
-
-          <!-- STEP 3: PC Check & Clickable Drive Cards -->
-          <section class="step-pane" id="step-3" aria-labelledby="s3Title" hidden>
             <div class="pane-head compact">
-              <span class="kicker" id="s3Kicker">STEP 3 OF 5</span>
-              <h1 id="s3Title">PC Check &amp; Install Drive</h1>
-              <p class="lead" id="s3Lead">Pick a drive with enough free space. We organize everything into GTA 6 automatically.</p>
+              <span class="kicker" id="s2Kicker">STEP 2 OF 5</span>
+              <h1 id="s2Title">PC Check &amp; Install Drive</h1>
+              <p class="lead" id="s2Lead">Pick an SSD with enough free space. We organize GTA 6 automatically.</p>
             </div>
 
             <div class="checks-strip" id="pcChecksStrip"></div>
 
             <div class="drive-section">
               <div class="drive-section-head">
-                <span class="field-label" id="lblChooseDrive">Select Drive</span>
+                <span class="field-label" id="lblChooseDrive">Select SSD Drive</span>
                 <button type="button" class="link-subtle" id="btnBrowseCustom">Browse custom folder…</button>
               </div>
               <div class="drive-grid" id="driveGrid"></div>
@@ -160,8 +137,31 @@
             <div class="status-banner" id="preflightStatus" hidden></div>
 
             <div class="pane-footer between">
+              <button type="button" class="btn btn-ghost" id="btnBack2">← Back</button>
+              <button type="button" class="btn btn-primary btn-lg" id="btnNext2">Continue to Activation →</button>
+            </div>
+          </section>
+
+          <!-- STEP 3: Activation Code -->
+          <section class="step-pane" id="step-3" aria-labelledby="s3Title" hidden>
+            <div class="pane-head">
+              <span class="kicker" id="s3Kicker">STEP 3 OF 5</span>
+              <h1 id="s3Title">Enter Your Activation Code</h1>
+              <p class="lead" id="s3Lead">Paste the DKN code from your Dukkan Games order or WhatsApp.</p>
+            </div>
+            <div class="glass-card">
+              <label class="field-label" for="inputCode" id="lblCode">Activation Code</label>
+              <div class="input-row">
+                <input type="text" id="inputCode" class="code-input" placeholder="DKN-XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" />
+                <button type="button" class="btn btn-ghost" id="btnPasteCode">Paste</button>
+              </div>
+              <div class="status-banner" id="activationStatus" hidden></div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnCodeWhatsApp" hidden>Contact WhatsApp Support ↗</button>
+            </div>
+            <div class="pane-spacer"></div>
+            <div class="pane-footer between">
               <button type="button" class="btn btn-ghost" id="btnBack3">← Back</button>
-              <button type="button" class="btn btn-primary btn-lg" id="btnNext3">Continue to Download →</button>
+              <button type="button" class="btn btn-primary btn-lg" id="btnActivate">Activate &amp; Continue →</button>
             </div>
           </section>
 

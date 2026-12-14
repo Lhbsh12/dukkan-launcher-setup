@@ -213,21 +213,21 @@ function applyTranslations() {
   $('s2Kicker').textContent = t('s2Kicker');
   $('s2Title').textContent = t('s2Title');
   $('s2Lead').textContent = t('s2Lead');
-  $('lblCode').textContent = t('lblCode');
-  $('btnPasteCode').textContent = t('pasteBtn');
-  $('btnCodeWhatsApp').textContent = t('codeSupportBtn');
-  $('btnBack2').textContent = t('backBtn');
-  $('btnActivate').textContent = t('activateBtn');
-
-  $('s3Kicker').textContent = t('s3Kicker');
-  $('s3Title').textContent = t('s3Title');
-  $('s3Lead').textContent = t('s3Lead');
   $('lblChooseDrive').textContent = t('lblChooseDrive');
   $('btnBrowseCustom').textContent = t('browseCustom');
   $('lblLayoutGame').textContent = t('lblLayoutGame');
   $('lblLayoutPort').textContent = t('lblLayoutPort');
+  $('btnBack2').textContent = t('backBtn');
+  $('btnNext2').textContent = t('btnNext2');
+
+  $('s3Kicker').textContent = t('s3Kicker');
+  $('s3Title').textContent = t('s3Title');
+  $('s3Lead').textContent = t('s3Lead');
+  $('lblCode').textContent = t('lblCode');
+  $('btnPasteCode').textContent = t('pasteBtn');
+  $('btnCodeWhatsApp').textContent = t('codeSupportBtn');
   $('btnBack3').textContent = t('backBtn');
-  $('btnNext3').textContent = t('btnNext3');
+  $('btnActivate').textContent = t('activateBtn');
 
   $('s4Kicker').textContent = t('s4Kicker');
   $('s4Title').textContent = t('s4Title');
@@ -278,7 +278,7 @@ function goStep(n) {
     li.classList.toggle('is-active', s === n);
     li.classList.toggle('is-done', s < n);
   }
-  if (n === 3) void refreshPreflightAndDrives();
+  if (n === 2) void refreshPreflightAndDrives();
   if (n === 4) {
     $('dlTargetPath').textContent = state.selectedGameDir;
     updateDownloadButtons();
@@ -318,14 +318,22 @@ function renderDriveCards() {
     const card = document.createElement('button');
     card.type = 'button';
     const selected = state.selectedGameDir.toLowerCase() === d.gameDir.toLowerCase();
-    const disabled = !d.isNtfs || !d.enoughSpace;
+    const isHdd = d.driveKind === 'hdd' || d.isSsd === false;
+    const disabled = !d.isNtfs || isHdd || !d.enoughSpace;
     card.className = `drive-card${selected ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}`;
 
     const freeGb = formatGb(d.freeBytes);
+    const kindTag = d.driveKind === 'ssd' ? t('driveSsdBadge') : d.driveKind === 'hdd' ? t('driveHddBadge') : '';
     let badgeText = '';
     let badgeClass = '';
-    if (!d.isNtfs) {
+    if (d.driveKind === 'hdd') {
+      badgeText = t('driveHdd');
+      badgeClass = ' bad';
+    } else if (!d.isNtfs) {
       badgeText = t('driveFat32');
+      badgeClass = ' bad';
+    } else if (!d.isSsd) {
+      badgeText = t('driveHdd');
       badgeClass = ' bad';
     } else if (d.hasExistingGame) {
       badgeText = t('driveExisting');
@@ -342,7 +350,7 @@ function renderDriveCards() {
         <span class="drive-name">${d.letter}\\ ${d.label ? `(${d.label})` : ''}</span>
         ${badgeText ? `<span class="drive-badge${badgeClass}">${badgeText}</span>` : ''}
       </div>
-      <span class="drive-meta">${t('driveFree', { gb: freeGb })} · ${d.filesystem}</span>
+      <span class="drive-meta">${t('driveFree', { gb: freeGb })}${kindTag ? ` · ${kindTag}` : ''} · ${d.filesystem}</span>
     `;
     card.addEventListener('click', () => {
       state.selectedGameDir = d.gameDir;
@@ -362,7 +370,7 @@ function updateLayoutPreview() {
 
 async function runPreflightForSelected() {
   const strip = $('pcChecksStrip');
-  const nextBtn = $('btnNext3');
+  const nextBtn = $('btnNext2');
   nextBtn.disabled = true;
   if (!state.selectedGameDir) return;
   try {
@@ -373,7 +381,7 @@ async function runPreflightForSelected() {
     });
     strip.innerHTML = '';
     const visibleChecks = report.checks.filter(
-      (x) => ['os', 'gpu', 'vcpp', 'disk_space'].includes(x.id) || (x.id === 'filesystem' && x.level !== 'green')
+      (x) => ['os', 'gpu', 'vcpp', 'drive_type', 'disk_space'].includes(x.id) || (x.id === 'filesystem' && x.level !== 'green')
     );
     for (const c of visibleChecks) {
       const div = document.createElement('div');
@@ -442,18 +450,28 @@ async function refreshPreflightAndDrives() {
     const reqBytes = state.manifest?.totalBytes || 0;
     const drives = await invoke('list_drives', { requiredBytes: reqBytes });
     state.drives = drives || [];
-    if (!state.selectedGameDir && drives.length) {
-      const pick = drives.find((d) => d.recommended) || drives[0];
-      state.selectedGameDir = pick.gameDir;
-      state.selectedPortDir = pick.portDir;
+    const pickBest = drives.find((d) => d.recommended) || drives.find((d) => d.isSsd) || drives[0];
+    if (!state.selectedGameDir && pickBest) {
+      state.selectedGameDir = pickBest.gameDir;
+      state.selectedPortDir = pickBest.portDir;
     } else if (state.selectedGameDir) {
-      const layout = await invoke('derive_target_layout', { selectedPath: state.selectedGameDir });
-      state.selectedGameDir = layout.gameDir;
-      state.selectedPortDir = layout.portDir;
+      const selectedDrive = drives.find((d) => d.gameDir.toLowerCase() === state.selectedGameDir.toLowerCase());
+      if (selectedDrive && !selectedDrive.isSsd && pickBest && pickBest.isSsd) {
+        state.selectedGameDir = pickBest.gameDir;
+        state.selectedPortDir = pickBest.portDir;
+      } else {
+        const layout = await invoke('derive_target_layout', { selectedPath: state.selectedGameDir });
+        state.selectedGameDir = layout.gameDir;
+        state.selectedPortDir = layout.portDir;
+      }
     }
     updateLayoutPreview();
     renderDriveCards();
     await runPreflightForSelected();
+    if (drives.length && !drives.some((d) => d.isSsd && d.enoughSpace && d.isNtfs) && state.preflightOk === false) {
+      const curBanner = $('preflightStatus')?.textContent?.trim();
+      if (!curBanner) setBanner('preflightStatus', t('noSsdFlag'), 'err');
+    }
   } catch (err) {
     setBanner('preflightStatus', String(err), 'err');
   }
@@ -665,11 +683,11 @@ function wireEvents() {
 
   $('btnNext1').addEventListener('click', () => goStep(2));
   $('btnBack2').addEventListener('click', () => goStep(1));
-  $('btnBack3').addEventListener('click', () => goStep(2));
-  $('btnNext3').addEventListener('click', () => {
-    if (state.preflightOk) goStep(4);
+  $('btnNext2').addEventListener('click', () => {
+    if (state.preflightOk) goStep(3);
     else setBanner('preflightStatus', t('driveSelectFirst'), 'err');
   });
+  $('btnBack3').addEventListener('click', () => goStep(2));
   $('btnBack4').addEventListener('click', () => goStep(3));
   $('btnNext4').addEventListener('click', () => goStep(5));
 
@@ -690,7 +708,7 @@ function wireEvents() {
   $('btnActivate').addEventListener('click', async () => {
     const raw = $('inputCode').value.trim();
     if (!raw && state.wizard?.hasCachedActivation) {
-      goStep(3);
+      goStep(4);
       return;
     }
     $('btnActivate').disabled = true;
@@ -703,7 +721,7 @@ function wireEvents() {
         if (res.release?.repo) state.wizard.cachedReleaseRepo = res.release.repo;
         if (res.release?.minVersion) state.wizard.cachedReleaseMinVersion = res.release.minVersion;
         setBanner('activationStatus', state.lang === 'ar' ? res.messageAr : res.messageEn, 'ok');
-        setTimeout(() => goStep(3), 450);
+        setTimeout(() => goStep(4), 450);
       } else {
         setBanner('activationStatus', state.lang === 'ar' ? res.messageAr : res.messageEn, 'err');
         if (res.statusCode === 409) $('btnCodeWhatsApp').hidden = false;
@@ -775,9 +793,9 @@ function wireEvents() {
     } catch (err) {
       btn.disabled = false;
       $('txtSetupUpdate').textContent = t('updateSetup', { ver: state.setupUpdate?.latestVersion || '' });
-      const stepBanners = { 2: 'activationStatus', 3: 'preflightStatus', 4: 'downloadStatus', 5: 'portStatusBanner' };
+      const stepBanners = { 2: 'preflightStatus', 3: 'activationStatus', 4: 'downloadStatus', 5: 'portStatusBanner' };
       if (!stepBanners[state.step]) goStep(2);
-      setBanner(stepBanners[state.step] || 'activationStatus', String(err), 'err');
+      setBanner(stepBanners[state.step] || 'preflightStatus', String(err), 'err');
     }
   });
 }

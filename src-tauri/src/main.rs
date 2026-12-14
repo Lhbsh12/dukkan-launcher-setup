@@ -243,6 +243,7 @@ async fn run_preflight(
         &probe_urls,
         &OsSystemProvider,
         &OsSystemProvider,
+        &OsSystemProvider,
     )
     .await;
     if let Some(update_item) = update_check_item {

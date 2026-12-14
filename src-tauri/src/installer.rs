@@ -1256,8 +1256,8 @@ mod tests {
         assert!(merged.audio_muted);
 
         // Launcher header signature check succeeds cleanly
-        let sums = "# DukkanGames Launcher Lhbsh12/dukkangames-launcher v2.1.1\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  DukkanGamesLauncher.exe\n";
-        verify_checksums_header(sums, "Lhbsh12/dukkangames-launcher", "v2.1.1").unwrap();
+        let sums = "# DukkanGames Launcher Lhbsh12/dukkangames-launcher v2.2.0\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  DukkanGamesLauncher.exe\n";
+        verify_checksums_header(sums, "Lhbsh12/dukkangames-launcher", "v2.2.0").unwrap();
     }
 
     #[tokio::test]

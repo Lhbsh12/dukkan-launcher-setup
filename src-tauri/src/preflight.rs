@@ -19,6 +19,33 @@ pub trait DiskSpaceProvider: Send + Sync {
     fn available_bytes(&self, path: &Path) -> Result<u64>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveMediaKind {
+    Ssd,
+    Hdd,
+    Unknown,
+}
+
+impl DriveMediaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssd => "ssd",
+            Self::Hdd => "hdd",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn is_ssd(self) -> bool {
+        self == Self::Ssd
+    }
+}
+
+pub trait DriveMediaProvider: Send + Sync {
+    fn drive_media_kind(&self, path: &Path) -> DriveMediaKind;
+    fn has_any_ssd(&self) -> bool;
+}
+
 pub struct OsSystemProvider;
 
 #[derive(Clone, Debug, Serialize)]
@@ -307,6 +334,8 @@ pub struct DriveInfo {
     pub free_bytes: u64,
     pub total_bytes: u64,
     pub is_ntfs: bool,
+    pub is_ssd: bool,
+    pub drive_kind: String,
     pub enough_space: bool,
     pub recommended: bool,
     pub has_existing_game: bool,
@@ -412,6 +441,8 @@ pub fn list_fixed_drives(required_bytes: u64) -> Vec<DriveInfo> {
             }
         }
         let is_ntfs = !is_fat32_or_fat(&filesystem);
+        let media_kind = detect_drive_letter_media_kind(letter_char);
+        let is_ssd = media_kind.is_ssd();
         let needed = required_space_with_headroom(required_bytes);
         let (gta_root, game_dir, port_dir) = derive_gta6_layout(&root_path);
         let has_existing_game = Path::new(&game_dir).join("game_scarlett_master.exe").is_file();
@@ -425,6 +456,8 @@ pub fn list_fixed_drives(required_bytes: u64) -> Vec<DriveInfo> {
             free_bytes: avail,
             total_bytes: total,
             is_ntfs,
+            is_ssd,
+            drive_kind: media_kind.as_str().to_owned(),
             enough_space,
             recommended: false,
             has_existing_game,
@@ -434,11 +467,13 @@ pub fn list_fixed_drives(required_bytes: u64) -> Vec<DriveInfo> {
         });
     }
 
-    // Pick best recommended drive: existing game > eligible non-system drive > eligible system drive
+    // SSDs strictly come first; HDDs are never recommended or auto-selected.
+    drives.sort_by_key(|d| (!d.is_ssd, d.drive_kind == "hdd", d.letter.clone()));
+
     let best_idx = drives
         .iter()
         .enumerate()
-        .filter(|(_, d)| d.is_ntfs && d.enough_space)
+        .filter(|(_, d)| d.is_ntfs && d.is_ssd && d.enough_space)
         .max_by_key(|(_, d)| {
             let existing_bonus = if d.has_existing_game { 2u8 } else { 0u8 };
             let non_sys = if !d.letter.starts_with(sys_drive) { 1u8 } else { 0u8 };
@@ -476,6 +511,237 @@ pub fn required_space_with_headroom(total_bytes: u64) -> u64 {
 
 pub fn remaining_space_needed(total_bytes: u64, already_on_disk_bytes: u64) -> u64 {
     required_space_with_headroom(total_bytes).saturating_sub(already_on_disk_bytes)
+}
+
+#[cfg(windows)]
+fn detect_drive_letter_media_kind(letter: char) -> DriveMediaKind {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use windows::{
+        Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+        Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+        Win32::System::IO::DeviceIoControl,
+        Win32::System::Ioctl::{
+            DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY,
+            PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+            StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+        },
+        core::PCWSTR,
+    };
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let vol_path = format!(r"\\.\{letter}:");
+    let wide_vol: Vec<u16> = Path::new(&vol_path)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    if let Ok(handle) = unsafe {
+        CreateFileW(
+            PCWSTR(wide_vol.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    } && handle != INVALID_HANDLE_VALUE
+    {
+        let _guard = HandleGuard(handle);
+
+        // 1) Seek penalty check (false = SSD/NVMe, true = rotational HDD)
+        let mut query: STORAGE_PROPERTY_QUERY = unsafe { zeroed() };
+        query.PropertyId = StorageDeviceSeekPenaltyProperty;
+        query.QueryType = PropertyStandardQuery;
+        let mut seek_desc: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { zeroed() };
+        let mut bytes_returned: u32 = 0;
+        let seek_ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some(&query as *const _ as *const c_void),
+                size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some(&mut seek_desc as *mut _ as *mut c_void),
+                size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+                Some(&mut bytes_returned),
+                None,
+            )
+        };
+        if seek_ok.is_ok() && bytes_returned >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32 {
+            let incur_raw: u8 = unsafe { *(&seek_desc.IncursSeekPenalty as *const _ as *const u8) };
+            return if incur_raw != 0 {
+                DriveMediaKind::Hdd
+            } else {
+                DriveMediaKind::Ssd
+            };
+        }
+
+        // 2) BusType fallback for controllers reporting NVMe without seek-penalty descriptor
+        query.PropertyId = StorageDeviceProperty;
+        query.QueryType = PropertyStandardQuery;
+        let mut buf = [0u8; 1024];
+        let mut dev_returned: u32 = 0;
+        let dev_ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some(&query as *const _ as *const c_void),
+                size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                buf.len() as u32,
+                Some(&mut dev_returned),
+                None,
+            )
+        };
+        if dev_ok.is_ok() && dev_returned as usize >= size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+            let desc = unsafe { &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+            // 17 == BusTypeNvme
+            if desc.BusType.0 == 17 {
+                return DriveMediaKind::Ssd;
+            }
+        }
+    }
+
+    // 3) CIM MSFT_PhysicalDisk fallback for Storage Spaces / spanned volumes
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let letter_str = letter.to_string();
+    if let Ok(out) = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "$ErrorActionPreference='SilentlyContinue'; $p=Get-Partition -DriveLetter $env:DKN_DRV; if($p){ ($p | Get-Disk | Get-PhysicalDisk | Select-Object -ExpandProperty MediaType) -join ',' }",
+        ])
+        .env("DKN_DRV", &letter_str)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_uppercase();
+        if stdout.contains("HDD") {
+            return DriveMediaKind::Hdd;
+        }
+        if stdout.contains("SSD") || stdout.contains("SCM") {
+            return DriveMediaKind::Ssd;
+        }
+    }
+
+    DriveMediaKind::Unknown
+}
+
+#[cfg(not(windows))]
+fn detect_drive_letter_media_kind(_letter: char) -> DriveMediaKind {
+    DriveMediaKind::Unknown
+}
+
+#[cfg(windows)]
+impl DriveMediaProvider for OsSystemProvider {
+    fn drive_media_kind(&self, path: &Path) -> DriveMediaKind {
+        let root = extract_volume_root(path);
+        match root.to_string_lossy().chars().next() {
+            Some(ch) if ch.is_ascii_alphabetic() => detect_drive_letter_media_kind(ch.to_ascii_uppercase()),
+            _ => DriveMediaKind::Unknown,
+        }
+    }
+
+    fn has_any_ssd(&self) -> bool {
+        list_fixed_drives(0).iter().any(|d| d.is_ssd)
+    }
+}
+
+#[cfg(not(windows))]
+impl DriveMediaProvider for OsSystemProvider {
+    fn drive_media_kind(&self, _path: &Path) -> DriveMediaKind {
+        DriveMediaKind::Ssd
+    }
+
+    fn has_any_ssd(&self) -> bool {
+        true
+    }
+}
+
+pub fn validate_target_drive_media(kind: DriveMediaKind, any_ssd_present: bool) -> CheckItem {
+    match kind {
+        DriveMediaKind::Ssd => CheckItem {
+            id: "drive_type".to_owned(),
+            level: "green".to_owned(),
+            title_en: "Drive Type: SSD Ready".to_owned(),
+            title_ar: "نوع القرص: SSD سريع وجاهز".to_owned(),
+            detail_en: "Solid-state drive verified for smooth loading and streaming.".to_owned(),
+            detail_ar: "تم التأكد أن القرص من نوع SSD السريع المناسب للعبة.".to_owned(),
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        },
+        DriveMediaKind::Hdd => CheckItem {
+            id: "drive_type".to_owned(),
+            level: "red".to_owned(),
+            title_en: "Drive Type: HDD (SSD Required)".to_owned(),
+            title_ar: "نوع القرص: HDD (يتطلب قرص SSD فقط)".to_owned(),
+            detail_en: if any_ssd_present {
+                "GTA VI must be installed on an SSD, not a mechanical HDD. Select an SSD drive above to continue.".to_owned()
+            } else {
+                "No SSD drive was detected on this PC. GTA VI requires an SSD and cannot be downloaded onto an HDD.".to_owned()
+            },
+            detail_ar: if any_ssd_present {
+                "يجب تثبيت GTA VI على قرص SSD سريع وليس على قرص HDD عادي. اختر قرص SSD بالأعلى للمتابعة.".to_owned()
+            } else {
+                "لم يتم اكتشاف أي قرص SSD على جهازك. لعبة GTA VI تتطلب قرص SSD ولا يمكن تحميلها على HDD.".to_owned()
+            },
+            action_url: None,
+            action_label_en: None,
+            action_label_ar: None,
+            action_kind: None,
+        },
+        DriveMediaKind::Unknown => {
+            if !any_ssd_present {
+                CheckItem {
+                    id: "drive_type".to_owned(),
+                    level: "red".to_owned(),
+                    title_en: "No SSD drive detected on this PC".to_owned(),
+                    title_ar: "لم يتم اكتشاف قرص SSD على جهازك".to_owned(),
+                    detail_en: "GTA VI requires an internal SSD with 210+ GB free space. HDDs are not supported.".to_owned(),
+                    detail_ar: "تتطلب GTA VI قرص SSD داخلي بمساحة 210+ غيغابايت حرة. الأقراص التقليدية HDD غير مدعومة.".to_owned(),
+                    action_url: None,
+                    action_label_en: None,
+                    action_label_ar: None,
+                    action_kind: None,
+                }
+            } else {
+                CheckItem {
+                    id: "drive_type".to_owned(),
+                    level: "yellow".to_owned(),
+                    title_en: "Drive Type: SSD check unconfirmed".to_owned(),
+                    title_ar: "نوع القرص: تعذر تأكيد SSD تلقائياً".to_owned(),
+                    detail_en: "Make sure this folder is on an SSD rather than a mechanical HDD.".to_owned(),
+                    detail_ar: "تأكد أن هذا المجلد يقع على قرص SSD وليس على قرص HDD عادي.".to_owned(),
+                    action_url: None,
+                    action_label_en: None,
+                    action_label_ar: None,
+                    action_kind: None,
+                }
+            }
+        }
+    }
 }
 
 pub fn format_gb(bytes: u64) -> f64 {
@@ -1077,9 +1343,15 @@ pub async fn run_preflight_checks(
     mirror_probe_urls: &[String],
     fs_checker: &dyn FilesystemChecker,
     space_provider: &dyn DiskSpaceProvider,
+    media_provider: &dyn DriveMediaProvider,
 ) -> PreflightReport {
     let (os_check, os_summary, vcpp_check) = detect_os_and_vcpp();
     let (gpu_check, gpu_summary) = detect_gpu_check();
+
+    let drive_media_check = validate_target_drive_media(
+        media_provider.drive_media_kind(target_dir),
+        media_provider.has_any_ssd(),
+    );
 
     let fs_name = fs_checker
         .filesystem_name(target_dir)
@@ -1097,11 +1369,11 @@ pub async fn run_preflight_checks(
         CheckItem {
             id: "mirrors".to_owned(),
             level: "yellow".to_owned(),
-            title_en: "Download servers will connect on Step 5".to_owned(),
-            title_ar: "سيرفرات التحميل جاهزة للاتصال في الخطوة 5".to_owned(),
-            detail_en: "You can download automatically in Step 5 or choose an existing folder on your PC."
+            title_en: "Download servers will connect on Step 4".to_owned(),
+            title_ar: "سيرفرات التحميل جاهزة للاتصال في الخطوة 4".to_owned(),
+            detail_en: "You can download automatically in Step 4 or choose an existing folder on your PC."
                 .to_owned(),
-            detail_ar: "يمكنك التحميل تلقائياً في الخطوة 5 أو اختيار مجلد اللعبة الموجود على جهازك."
+            detail_ar: "يمكنك التحميل تلقائياً في الخطوة 4 أو اختيار مجلد اللعبة الموجود على جهازك."
                 .to_owned(),
             action_url: None,
             action_label_en: None,
@@ -1141,7 +1413,8 @@ pub async fn run_preflight_checks(
 
     let os_ok = os_check.level != "red";
     let fs_ok = fs_check.level != "red";
-    let can_proceed = os_ok && fs_ok && space_ok;
+    let media_ok = drive_media_check.level != "red";
+    let can_proceed = os_ok && fs_ok && space_ok && media_ok;
 
     PreflightReport {
         can_proceed,
@@ -1151,7 +1424,7 @@ pub async fn run_preflight_checks(
         available_bytes,
         required_bytes,
         remaining_needed_bytes,
-        checks: vec![os_check, gpu_check, vcpp_check, fs_check, disk_check, mirror_check],
+        checks: vec![os_check, gpu_check, vcpp_check, drive_media_check, fs_check, disk_check, mirror_check],
         mirrors,
     }
 }
@@ -1171,6 +1444,16 @@ mod tests {
     impl DiskSpaceProvider for MockSpace {
         fn available_bytes(&self, _path: &Path) -> Result<u64> {
             Ok(self.0)
+        }
+    }
+
+    struct MockMedia(DriveMediaKind, bool);
+    impl DriveMediaProvider for MockMedia {
+        fn drive_media_kind(&self, _path: &Path) -> DriveMediaKind {
+            self.0
+        }
+        fn has_any_ssd(&self) -> bool {
+            self.1
         }
     }
 
@@ -1217,12 +1500,73 @@ mod tests {
             &[],
             &MockFs("FAT32"),
             &MockSpace(1_000_000_000),
+            &MockMedia(DriveMediaKind::Ssd, true),
         )
         .await;
         assert!(!rep.can_proceed);
         assert_eq!(rep.filesystem, "FAT32");
         assert!(rep.checks.iter().any(|c| c.id == "filesystem" && c.level == "red"));
         assert!(rep.checks.iter().any(|c| c.id == "disk_space" && c.level == "red"));
+    }
+
+    #[tokio::test]
+    async fn preflight_blocks_hdd_and_flags_no_ssd() {
+        let client = Client::new();
+        let hdd_rep = run_preflight_checks(
+            &client,
+            Path::new("E:\\GTA 6\\Game Files"),
+            10_000_000_000,
+            0,
+            &[],
+            &MockFs("NTFS"),
+            &MockSpace(500_000_000_000),
+            &MockMedia(DriveMediaKind::Hdd, true),
+        )
+        .await;
+        assert!(!hdd_rep.can_proceed);
+        let hdd_item = hdd_rep.checks.iter().find(|c| c.id == "drive_type").unwrap();
+        assert_eq!(hdd_item.level, "red");
+        assert!(hdd_item.detail_en.contains("SSD"));
+
+        let no_ssd_rep = run_preflight_checks(
+            &client,
+            Path::new("E:\\GTA 6\\Game Files"),
+            10_000_000_000,
+            0,
+            &[],
+            &MockFs("NTFS"),
+            &MockSpace(500_000_000_000),
+            &MockMedia(DriveMediaKind::Unknown, false),
+        )
+        .await;
+        assert!(!no_ssd_rep.can_proceed);
+        assert!(no_ssd_rep.checks.iter().any(|c| c.id == "drive_type" && c.level == "red"));
+
+        let ssd_rep = run_preflight_checks(
+            &client,
+            Path::new("G:\\GTA 6\\Game Files"),
+            10_000_000_000,
+            0,
+            &[],
+            &MockFs("NTFS"),
+            &MockSpace(500_000_000_000),
+            &MockMedia(DriveMediaKind::Ssd, true),
+        )
+        .await;
+        assert!(ssd_rep.can_proceed);
+        assert!(ssd_rep.checks.iter().any(|c| c.id == "drive_type" && c.level == "green"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_probe_never_recommends_hdd() {
+        let drives = list_fixed_drives(0);
+        for d in &drives {
+            if d.drive_kind == "hdd" {
+                assert!(!d.is_ssd);
+                assert!(!d.recommended, "HDD drive {} must never be recommended", d.letter);
+            }
+        }
     }
 
     #[test]

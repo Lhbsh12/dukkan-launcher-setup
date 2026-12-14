@@ -487,16 +487,15 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
     let saved_cfg = load_saved_port_config_primary(&config_path);
     let audio_muted = saved_cfg.as_ref().is_some_and(|c| c.audio_muted);
     let drives = list_fixed_drives(225 * 1024 * 1024 * 1024);
-    let default_drive_game = drives
+    let default_drive = drives
         .iter()
         .find(|d| d.recommended)
-        .or_else(|| drives.first())
+        .or_else(|| drives.iter().find(|d| d.is_ssd))
+        .or_else(|| drives.first());
+    let default_drive_game = default_drive
         .map(|d| PathBuf::from(&d.game_dir))
         .unwrap_or_else(default_game_data_dir);
-    let default_drive_port = drives
-        .iter()
-        .find(|d| d.recommended)
-        .or_else(|| drives.first())
+    let default_drive_port = default_drive
         .map(|d| PathBuf::from(&d.port_dir))
         .unwrap_or_else(default_port_install_dir);
 
