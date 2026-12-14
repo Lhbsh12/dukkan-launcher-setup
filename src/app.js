@@ -7,12 +7,12 @@
   const GUIDE_URL = 'https://dukkangames.com/launcher-guide';
   const WHATSAPP_BASE = 'https://wa.me/962776473265';
   const SETUP_LATEST_DOWNLOAD_URL =
-    'https://github.com/Lhbsh12/dukkan-launcher-setup/releases/latest/download/DukkanSetup.exe';
+    'https://github.com/Lhbsh12/dukkangames-launcher/releases/latest/download/DukkanGamesLauncher.exe';
 
   const state = {
     step: 1,
     lang: 'en',
-    setupVersion: '1.1.6',
+    setupVersion: '2.0.0',
     locales: {},
     activated: false,
     cachedCodePrefix: null,
@@ -35,7 +35,7 @@
     statuses: {},
     manifestInfo: null,
     manifestErrorKey: null,
-    portRepo: 'Lhbsh12/dukkan-port',
+    portRepo: 'Lhbsh12/dukkangames-port',
     portDir: '',
     gameDataDir: '',
     offlineBundle: null
@@ -478,9 +478,9 @@
 
   function friendlyErrorKey(err, fallbackKey = 'errFriendlyGeneric') {
     const raw = String(err || '');
-    console.error('[dukkan-setup error]', raw);
+    console.error('[dukkangames-launcher error]', raw);
     if (/path cannot be empty/i.test(raw)) return 'errEmptyPath';
-    if (/launcher was not found|لم يتم العثور على مشغّل دكّان بورت/i.test(raw)) return 'portStatusMissing';
+    if (/launcher was not found|لم يتم العثور على مشغّل دكّان (?:الألعاب )?بورت/i.test(raw)) return 'portStatusMissing';
     if (/update required|min_client_version/i.test(raw)) return 'errFriendlyUpdate';
     if (/signature|ed25519|tamper|roots_hash/i.test(raw)) return 'errFriendlyManifestSig';
     if (/currently open|being used by another process|access is denied|os error 32|os error 5/i.test(raw)) {
@@ -1311,7 +1311,7 @@
   });
 
   bootstrap().catch((err) => {
-    console.error('[dukkan-setup bootstrap]', err);
+    console.error('[dukkangames-launcher bootstrap]', err);
     const hasLocales = Boolean(state.locales?.en?.errBootstrap);
     if (hasLocales) {
       setStatusKey('welcome-status', 'welcome-status-text', 'errBootstrap', {}, 'error');
@@ -1319,7 +1319,7 @@
       applyStatusToDom(
         'welcome-status',
         'welcome-status-text',
-        'Setup could not finish loading cleanly. Please reopen DukkanSetup.exe.',
+        'Setup could not finish loading cleanly. Please reopen DukkanGamesLauncher.exe.',
         'error'
       );
     }

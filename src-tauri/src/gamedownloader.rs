@@ -481,7 +481,7 @@ pub async fn fetch_verified_manifest_with_timeout(
     );
     let resp = client
         .get(manifest_url)
-        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+        .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
         .timeout(timeout)
         .send()
         .await
@@ -944,7 +944,7 @@ where
                     cfg.request_timeout,
                     client
                         .get(&mirror.url)
-                        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+                        .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
                         .header("Range", format!("bytes={req_start}-{req_end_incl}"))
                         .send(),
                 ) => res,
@@ -1849,11 +1849,11 @@ where
                 retry_count: 0,
                 host_used: "local-verify".to_owned(),
                 message_en: format!(
-                    "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanSetup.exe and run Repair again.",
+                    "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanGamesLauncher.exe and run Repair again.",
                     ver_status.current_version, ver_status.min_required_version
                 ),
                 message_ar: format!(
-                    "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanSetup.exe وأعد المحاولة.",
+                    "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanGamesLauncher.exe وأعد المحاولة.",
                     ver_status.current_version, ver_status.min_required_version
                 ),
             });
@@ -2241,11 +2241,11 @@ where
             retry_count: 0,
             host_used: "offline-bundle".to_owned(),
             message_en: format!(
-                "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanSetup.exe and retry offline import.",
+                "Setup update required: current version {} is below manifest minimum {}. Download the latest DukkanGamesLauncher.exe and retry offline import.",
                 ver_status.current_version, ver_status.min_required_version
             ),
             message_ar: format!(
-                "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanSetup.exe ثم أعد المحاولة.",
+                "يلزم تحديث أداة التثبيت: الإصدار الحالي {} أقدم من الحد الأدنى المطلوب {}. حمّل أحدث نسخة من DukkanGamesLauncher.exe ثم أعد المحاولة.",
                 ver_status.current_version, ver_status.min_required_version
             ),
         });
@@ -2685,7 +2685,7 @@ mod tests {
         fs::write(bundle.join("data-manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
 
         let cfg = DownloaderConfig {
-            current_client_version: "1.1.6".to_owned(),
+            current_client_version: "2.0.0".to_owned(),
             fs_checker: Arc::new(TestFs),
             space_provider: Arc::new(TestSpace),
             ..DownloaderConfig::default()

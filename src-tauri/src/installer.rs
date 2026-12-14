@@ -17,15 +17,15 @@ use zip::ZipArchive;
 
 use crate::activation::atomic_write_bytes;
 
-pub const DEFAULT_PORT_REPO: &str = "Lhbsh12/dukkan-port";
-pub const PORT_ASSET_NAME: &str = "dukkan-port-win64.zip";
+pub const DEFAULT_PORT_REPO: &str = "Lhbsh12/dukkangames-port";
+pub const PORT_ASSET_NAME: &str = "dukkangames-port-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
 pub const MAX_CHECKSUMS_BYTES: usize = 1024 * 1024; // 1 MB
 pub const MAX_SIGNATURE_BYTES: usize = 64 * 1024; // 64 KB
 pub const SETUP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SETUP_LATEST_DOWNLOAD_URL: &str =
-    "https://github.com/Lhbsh12/dukkan-launcher-setup/releases/latest/download/DukkanSetup.exe";
+    "https://github.com/Lhbsh12/dukkangames-launcher/releases/latest/download/DukkanGamesLauncher.exe";
 pub const PORT_RELEASE_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/dukkan-port-release.pub");
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -233,7 +233,8 @@ pub fn verify_checksums_header(checksums_text: &str, repo: &str, tag: &str) -> R
         .unwrap_or("")
         .trim_end_matches('\r');
     let header_ok = first_line
-        .strip_prefix("# Dukkan Port ")
+        .strip_prefix("# DukkanGames Port ")
+        .or_else(|| first_line.strip_prefix("# Dukkan Port "))
         .and_then(|rest| rest.rsplit_once(' '))
         .is_some_and(|(hdr_repo, hdr_tag)| hdr_repo.eq_ignore_ascii_case(repo) && hdr_tag == tag);
     ensure!(
@@ -353,7 +354,7 @@ where
     for attempt in 0..2 {
         let mut req = client
             .get(url)
-            .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"));
+            .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"));
         if existing > 0 {
             req = req.header("Range", format!("bytes={existing}-"));
         }
@@ -459,7 +460,7 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        // Preserve existing user config.json if re-installing/updating over existing Dukkan Port directory
+        // Preserve existing user config.json if re-installing/updating over existing DukkanGames Port directory
         if enclosed == Path::new("config.json") && out_path.exists() {
             continue;
         }
@@ -485,7 +486,7 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
                 };
                 if !replaced {
                     bail!(
-                        "Could not update Dukkan Port because its launcher files are currently open. Close Dukkan Port first and try again."
+                        "Could not update DukkanGames Port because its launcher files are currently open. Close DukkanGames Port first and try again."
                     );
                 }
             }
@@ -539,7 +540,7 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
         .unwrap_or_default();
 
     // Use Windows Shell SpecialFolders so OneDrive-redirected Desktops (default on Windows 11)
-    // and localized Start Menu folders receive the visible Dukkan Port icon!
+    // and localized Start Menu folders receive the visible DukkanGames Port icon!
     let ps_script = concat!(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
         "$ErrorActionPreference='Stop';",
@@ -547,9 +548,9 @@ pub fn create_windows_shortcuts(launcher_exe: &Path) -> Result<Vec<String>> {
         "$desk = $w.SpecialFolders('Desktop');",
         "$progs = $w.SpecialFolders('Programs');",
         "$paths = @();",
-        "if ($desk) { $paths += (Join-Path $desk 'Dukkan Port.lnk'); $oldD = Join-Path $desk 'Dukkan Whiskey.lnk'; if (Test-Path -LiteralPath $oldD) { Remove-Item -LiteralPath $oldD -Force -ErrorAction SilentlyContinue } };",
-        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'Dukkan Port.lnk'); $oldS = Join-Path $dir 'Dukkan Whiskey.lnk'; if (Test-Path -LiteralPath $oldS) { Remove-Item -LiteralPath $oldS -Force -ErrorAction SilentlyContinue } };",
-        "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'Dukkan Port'; $s.IconLocation = ($env:DKN_TARGET + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
+        "if ($desk) { $paths += (Join-Path $desk 'DukkanGames Port.lnk'); foreach ($legacy in @('Dukkan Port.lnk', 'Dukkan Whiskey.lnk')) { $oldD = Join-Path $desk $legacy; if (Test-Path -LiteralPath $oldD) { Remove-Item -LiteralPath $oldD -Force -ErrorAction SilentlyContinue } } };",
+        "if ($progs) { $dir = Join-Path $progs 'Dukkan Games'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $paths += (Join-Path $dir 'DukkanGames Port.lnk'); foreach ($legacy in @('Dukkan Port.lnk', 'Dukkan Whiskey.lnk')) { $oldS = Join-Path $dir $legacy; if (Test-Path -LiteralPath $oldS) { Remove-Item -LiteralPath $oldS -Force -ErrorAction SilentlyContinue } } };",
+        "foreach ($p in $paths) { $s = $w.CreateShortcut($p); $s.TargetPath = $env:DKN_TARGET; $s.WorkingDirectory = $env:DKN_WORKDIR; $s.Description = 'DukkanGames Port'; $s.IconLocation = ($env:DKN_TARGET + ',0'); $s.Save(); if (Test-Path -LiteralPath $p) { Write-Output $p } }"
     );
 
     let output = Command::new("powershell.exe")
@@ -593,7 +594,7 @@ async fn fetch_bounded_bytes(
 ) -> Result<Vec<u8>> {
     let resp = client
         .get(url)
-        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+        .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
         .timeout(timeout)
         .send()
         .await
@@ -642,7 +643,7 @@ async fn resolve_release_via_github_redirect(client: &Client, repo: &str) -> Res
     let latest_url = format!("https://github.com/{repo}/releases/latest");
     let resp = client
         .get(&latest_url)
-        .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+        .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
         .timeout(Duration::from_secs(20))
         .send()
         .await
@@ -713,7 +714,7 @@ where
     let api_result: Result<GitHubReleaseApi> = async {
         client
             .get(&url)
-            .header("User-Agent", format!("DukkanSetup/{SETUP_VERSION}"))
+            .header("User-Agent", format!("DukkanGamesLauncher/{SETUP_VERSION}"))
             .header("Accept", "application/vnd.github+json")
             .timeout(Duration::from_secs(20))
             .send()
@@ -806,7 +807,7 @@ where
 
     fs::create_dir_all(install_dir)?;
     let sha_tag = &expected_zip_sha[..16];
-    let part_zip = install_dir.join(format!(".tmp-dukkan-port-{sha_tag}.zip.part"));
+    let part_zip = install_dir.join(format!(".tmp-dukkangames-port-{sha_tag}.zip.part"));
 
     let mut actual_zip_sha = String::new();
     for attempt in 0..2 {
@@ -837,7 +838,7 @@ where
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let qdest = quarantine_dir.join(format!("{ts}-bad-dukkan-port-win64.zip.part"));
+        let qdest = quarantine_dir.join(format!("{ts}-bad-dukkangames-port-win64.zip.part"));
         if fs::rename(&part_zip, &qdest).is_err() {
             let _ = fs::copy(&part_zip, &qdest);
             let _ = fs::remove_file(&part_zip);
@@ -896,7 +897,7 @@ mod tests {
 
     #[test]
     fn checksum_parser_and_config_roundtrip() {
-        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dukkan-port-win64.zip\n";
+        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dukkangames-port-win64.zip\n";
         let found = extract_checksum_for_asset(sums, PORT_ASSET_NAME).unwrap();
         assert_eq!(found, "a".repeat(64));
 
@@ -942,48 +943,54 @@ mod tests {
     fn github_redirect_tag_parser_binds_exact_repository() {
         assert_eq!(
             extract_tag_from_github_redirect(
-                "Lhbsh12/dukkan-port",
-                "https://github.com/Lhbsh12/dukkan-port/releases/tag/v0.1.1-dukkan.4"
+                "Lhbsh12/dukkangames-port",
+                "https://github.com/Lhbsh12/dukkangames-port/releases/tag/v0.2.0-dukkangames.1"
             )
             .as_deref(),
-            Some("v0.1.1-dukkan.4")
+            Some("v0.2.0-dukkangames.1")
         );
         assert_eq!(
             extract_tag_from_github_redirect(
-                "Lhbsh12/dukkan-port",
-                "https://github.com/Lhbsh12/dukkan-port/releases/tag/v0.1.1_dukkan.5"
+                "Lhbsh12/dukkangames-port",
+                "https://github.com/Lhbsh12/dukkangames-port/releases/tag/v0.2.0_dukkangames.2"
             )
             .as_deref(),
-            Some("v0.1.1_dukkan.5")
+            Some("v0.2.0_dukkangames.2")
         );
         assert_eq!(
             extract_tag_from_github_redirect(
-                "Lhbsh12/dukkan-port",
+                "Lhbsh12/dukkangames-port",
                 "https://github.com/evil/repo/releases/tag/v9.9.9"
             ),
             None
         );
         assert_eq!(
-            extract_tag_from_github_redirect("Lhbsh12/dukkan-port", "https://github.com/Lhbsh12/دكّان"),
+            extract_tag_from_github_redirect("Lhbsh12/dukkangames-port", "https://github.com/Lhbsh12/دكّان"),
             None
         );
     }
 
     #[test]
     fn verifies_signed_header_and_pins_remote_github_asset_urls() {
-        let valid = "# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.5\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dukkan-port-win64.zip\n";
-        verify_checksums_header(valid, "Lhbsh12/dukkan-port", "v0.1.1-dukkan.5").unwrap();
-        verify_checksums_header(&valid.replace('\n', "\r\n"), "lhbsh12/dukkan-port", "v0.1.1-dukkan.5").unwrap();
-        assert!(verify_checksums_header(valid, "Lhbsh12/dukkan-port", "v0.1.1-dukkan.6").is_err());
-        assert!(verify_checksums_header(valid, "other/repo", "v0.1.1-dukkan.5").is_err());
+        let valid = "# DukkanGames Port Lhbsh12/dukkangames-port v0.2.0-dukkangames.1\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dukkangames-port-win64.zip\n";
+        verify_checksums_header(valid, "Lhbsh12/dukkangames-port", "v0.2.0-dukkangames.1").unwrap();
+        verify_checksums_header(&valid.replace('\n', "\r\n"), "lhbsh12/dukkangames-port", "v0.2.0-dukkangames.1").unwrap();
+        verify_checksums_header(
+            "# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.9\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  dukkan-port-win64.zip\n",
+            "Lhbsh12/dukkan-port",
+            "v0.1.1-dukkan.9",
+        )
+        .unwrap();
+        assert!(verify_checksums_header(valid, "Lhbsh12/dukkangames-port", "v0.2.0-dukkangames.2").is_err());
+        assert!(verify_checksums_header(valid, "other/repo", "v0.2.0-dukkangames.1").is_err());
 
-        let pinned = "https://github.com/Lhbsh12/dukkan-port/releases/download/v0.1.1-dukkan.5/dukkan-port-win64.zip";
-        validate_asset_url(pinned, "Lhbsh12/dukkan-port", "v0.1.1-dukkan.5", PORT_ASSET_NAME, false).unwrap();
+        let pinned = "https://github.com/Lhbsh12/dukkangames-port/releases/download/v0.2.0-dukkangames.1/dukkangames-port-win64.zip";
+        validate_asset_url(pinned, "Lhbsh12/dukkangames-port", "v0.2.0-dukkangames.1", PORT_ASSET_NAME, false).unwrap();
         assert!(
             validate_asset_url(
-                "https://evil.example.com/dukkan-port-win64.zip",
-                "Lhbsh12/dukkan-port",
-                "v0.1.1-dukkan.5",
+                "https://evil.example.com/dukkangames-port-win64.zip",
+                "Lhbsh12/dukkangames-port",
+                "v0.2.0-dukkangames.1",
                 PORT_ASSET_NAME,
                 false
             )
@@ -992,8 +999,8 @@ mod tests {
         assert!(
             validate_asset_url(
                 pinned,
-                "Lhbsh12/dukkan-port",
-                "v0.1.1-dukkan.6",
+                "Lhbsh12/dukkangames-port",
+                "v0.2.0-dukkangames.2",
                 PORT_ASSET_NAME,
                 false
             )

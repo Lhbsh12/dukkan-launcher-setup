@@ -123,7 +123,7 @@ pub async fn download_and_install_vcpp() -> Result<VcppInstallResult> {
 
     let setup_ver = crate::installer::SETUP_VERSION;
     let client = Client::builder()
-        .user_agent(format!("DukkanSetup/{setup_ver}"))
+        .user_agent(format!("DukkanGamesLauncher/{setup_ver}"))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -796,12 +796,12 @@ fn detect_gpu_check() -> (CheckItem, String) {
             detail_en: if is_nvidia {
                 "NVIDIA GPU detected — an RTX series card is recommended for best performance, or adjust presets if needed.".to_owned()
             } else {
-                "NVIDIA RTX is recommended for best performance with Dukkan Port, but you can still continue.".to_owned()
+                "NVIDIA RTX is recommended for best performance with DukkanGames Port, but you can still continue.".to_owned()
             },
             detail_ar: if is_nvidia {
                 "تم اكتشاف كرت NVIDIA — يُفضّل كرت من فئة RTX لأفضل أداء، ويمكنك المتابعة بشكل طبيعي.".to_owned()
             } else {
-                "يُفضّل كرت شاشة NVIDIA RTX لأفضل أداء مع دكّان بورت، ويمكنك المتابعة بشكل طبيعي.".to_owned()
+                "يُفضّل كرت شاشة NVIDIA RTX لأفضل أداء مع دكّان الألعاب بورت، ويمكنك المتابعة بشكل طبيعي.".to_owned()
             },
             action_url: None,
             action_label_en: None,

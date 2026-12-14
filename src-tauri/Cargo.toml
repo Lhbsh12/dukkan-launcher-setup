@@ -1,8 +1,8 @@
 [package]
 name = "dukkan-setup"
-version = "1.1.6"
+version = "2.0.0"
 edition = "2024"
-description = "Dukkan Games bilingual Windows setup wizard and hardened game-data downloader"
+description = "DukkanGames Launcher bilingual Windows wizard and hardened game-data downloader"
 license = "MIT"
 
 [lib]
@@ -10,7 +10,7 @@ name = "dukkan_setup"
 path = "src/lib.rs"
 
 [[bin]]
-name = "DukkanSetup"
+name = "DukkanGamesLauncher"
 path = "src/main.rs"
 
 [[bin]]

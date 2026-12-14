@@ -142,10 +142,10 @@ async fn run_preflight(
                         "يلزم تحديث أداة التثبيت (v{} ← v{})",
                         ver_status.current_version, ver_status.min_required_version
                     ),
-                    detail_en: "A newer DukkanSetup.exe is required for this release. Click below to download it, then open the new file.".to_owned(),
-                    detail_ar: "يتطلب هذا الإصدار نسخة أحدث من DukkanSetup.exe. اضغط بالأسفل لتحميلها ثم افتح الملف الجديد.".to_owned(),
+                    detail_en: "A newer DukkanGamesLauncher.exe is required for this release. Click below to download it, then open the new file.".to_owned(),
+                    detail_ar: "يتطلب هذا الإصدار نسخة أحدث من DukkanGamesLauncher.exe. اضغط بالأسفل لتحميلها ثم افتح الملف الجديد.".to_owned(),
                     action_url: Some(SETUP_LATEST_DOWNLOAD_URL.to_owned()),
-                    action_label_en: Some("Download Latest DukkanSetup.exe ↗".to_owned()),
+                    action_label_en: Some("Download Latest DukkanGamesLauncher.exe ↗".to_owned()),
                     action_label_ar: Some("تحميل أحدث إصدار من أداة التثبيت ↗".to_owned()),
                     action_kind: None,
                 });
@@ -196,14 +196,16 @@ async fn install_port(
     let repo_name = repo
         .filter(|s| !s.trim().is_empty())
         .map(|r| {
-            if r.eq_ignore_ascii_case("Lhbsh12/dukkan-whiskey") {
+            if r.eq_ignore_ascii_case("Lhbsh12/dukkan-whiskey")
+                || r.eq_ignore_ascii_case("Lhbsh12/dukkan-port")
+            {
                 DEFAULT_PORT_REPO.to_owned()
             } else {
                 r
             }
         })
         .unwrap_or_else(|| DEFAULT_PORT_REPO.to_owned());
-    let install_trimmed = require_non_empty_trimmed(&install_dir, "Dukkan Port install folder")?;
+    let install_trimmed = require_non_empty_trimmed(&install_dir, "DukkanGames Port install folder")?;
     let install_path = PathBuf::from(&install_trimmed);
     let cfg_path = default_port_config_path();
     let app_clone = app.clone();
@@ -469,9 +471,9 @@ fn finalize_port_config(
             .unwrap_or_else(default_port_install_dir);
         let Some(candidate) = detect_installed_port(&dir) else {
             return Err(if language.eq_ignore_ascii_case("ar") {
-                "لم يتم العثور على مشغّل دكّان بورت في مجلد التثبيت. ارجع للخطوة 4 واضغط «تثبيت دكّان بورت» أولاً.".to_owned()
+                "لم يتم العثور على مشغّل دكّان الألعاب بورت في مجلد التثبيت. ارجع للخطوة 4 واضغط «تثبيت دكّان الألعاب بورت» أولاً.".to_owned()
             } else {
-                "Dukkan Port launcher was not found in the install folder. Go back to Step 4 and click Install Dukkan Port first.".to_owned()
+                "DukkanGames Port launcher was not found in the install folder. Go back to Step 4 and click Install DukkanGames Port first.".to_owned()
             });
         };
         std::process::Command::new(&candidate)

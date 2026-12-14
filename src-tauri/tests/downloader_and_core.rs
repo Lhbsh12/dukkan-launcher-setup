@@ -863,7 +863,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
                     if req.contains("DKN-2345-6789-ABCD") {
                         (
                             "200 OK",
-                            r#"{"ok":true,"activatedAt":"2026-12-13T10:00:00Z","retry":false,"receipt":{"version":1,"codePrefix":"DKN-2345","machineHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","activatedAt":"2026-12-13T10:00:00Z","signature":"sig"},"release":{"repo":"Lhbsh12/dukkan-port","minVersion":"0.1.1"}}"#,
+                            r#"{"ok":true,"activatedAt":"2026-12-13T10:00:00Z","retry":false,"receipt":{"version":1,"codePrefix":"DKN-2345","machineHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","activatedAt":"2026-12-13T10:00:00Z","signature":"sig"},"release":{"repo":"Lhbsh12/dukkangames-port","minVersion":"0.2.0"}}"#,
                         )
                     } else if req.contains("DKN-9999-8888-7777") {
                         ("409 Conflict", r#"{"ok":false,"error":"bound_to_other_pc"}"#)
@@ -940,7 +940,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     assert_eq!(telemetry_hits.load(Ordering::SeqCst), 1);
     api_srv.abort();
 
-    // 2. Signed Dukkan Port release installer verification
+    // 2. Signed DukkanGames Port release installer verification
     assert_eq!(PORT_RELEASE_PUBLIC_KEY.len(), 32);
     let zip_file = tmp.path().join("pkg.zip");
     {
@@ -953,7 +953,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     let zip_bytes = fs::read(&zip_file).unwrap();
     let expected_zip_sha = sha256_hex(&zip_bytes);
     let sums = format!(
-        "# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.3\n{expected_zip_sha}  dukkan-port-win64.zip\n"
+        "# DukkanGames Port Lhbsh12/dukkangames-port v0.2.0-dukkangames.1\n{expected_zip_sha}  dukkangames-port-win64.zip\n"
     )
     .into_bytes();
     let kp = TestKeypair::generate();
@@ -965,7 +965,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     let sig_c = sig.clone();
     let zip_c = zip_bytes.clone();
     let release_json = format!(
-        r#"{{"tag_name":"v0.1.1-dukkan.3","assets":[{{"name":"dukkan-port-win64.zip","browser_download_url":"http://127.0.0.1:{gh_port}/dl/dukkan-port-win64.zip","size":{}}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{gh_port}/dl/SHA256SUMS.txt","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{gh_port}/dl/SHA256SUMS.txt.sig","size":{}}}]}}"#,
+        r#"{{"tag_name":"v0.2.0-dukkangames.1","assets":[{{"name":"dukkangames-port-win64.zip","browser_download_url":"http://127.0.0.1:{gh_port}/dl/dukkangames-port-win64.zip","size":{}}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{gh_port}/dl/SHA256SUMS.txt","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{gh_port}/dl/SHA256SUMS.txt.sig","size":{}}}]}}"#,
         zip_c.len(),
         sums_c.len(),
         sig_c.len()
@@ -983,10 +983,10 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
                 let (ct, body): (&str, Vec<u8>) = match path {
-                    "/repos/Lhbsh12/dukkan-port/releases/latest" => ("application/json", rj.into_bytes()),
+                    "/repos/Lhbsh12/dukkangames-port/releases/latest" => ("application/json", rj.into_bytes()),
                     "/dl/SHA256SUMS.txt" => ("text/plain", sb),
                     "/dl/SHA256SUMS.txt.sig" => ("text/plain", sgb),
-                    "/dl/dukkan-port-win64.zip" => ("application/zip", zb),
+                    "/dl/dukkangames-port-win64.zip" => ("application/zip", zb),
                     _ => {
                         let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
                         return;
@@ -1005,14 +1005,14 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     // Seed a corrupt same-size .part file to prove quarantine + automatic fresh retry works!
     let port_dir = tmp.path().join("PortInstall");
     fs::create_dir_all(&port_dir).unwrap();
-    let stale_part = port_dir.join(format!(".tmp-dukkan-port-{}.zip.part", &expected_zip_sha[..16]));
+    let stale_part = port_dir.join(format!(".tmp-dukkangames-port-{}.zip.part", &expected_zip_sha[..16]));
     fs::write(&stale_part, vec![0xFFu8; zip_bytes.len()]).unwrap();
 
     let cfg_path = port_dir.join("config.json");
     let installed = install_verified_port(
         &client,
         &format!("http://127.0.0.1:{gh_port}"),
-        "Lhbsh12/dukkan-port",
+        "Lhbsh12/dukkangames-port",
         &port_dir,
         &cfg_path,
         "ar",
@@ -1023,7 +1023,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     )
     .await
     .unwrap();
-    assert_eq!(installed.version, "v0.1.1-dukkan.3");
+    assert_eq!(installed.version, "v0.2.0-dukkangames.1");
     assert!(port_dir.join("whiskey-launcher.exe").exists());
     assert!(port_dir.join(".quarantine").is_dir(), "Stale corrupt .part should be quarantined");
     let cfg_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
@@ -1036,7 +1036,7 @@ async fn activation_and_telemetry_mock_server_and_installer_ed25519_verification
     let rej = install_verified_port(
         &client,
         &format!("http://127.0.0.1:{gh_port}"),
-        "Lhbsh12/dukkan-port",
+        "Lhbsh12/dukkangames-port",
         &bad_dir,
         &bad_dir.join("config.json"),
         "en",
@@ -1613,7 +1613,7 @@ async fn installer_rejects_oversized_checksums_and_signature_files() {
                     "/repos/Lhbsh12/big-sums/releases/latest" => (
                         "application/json",
                         format!(
-                            r#"{{"tag_name":"v1.0.0","assets":[{{"name":"dukkan-port-win64.zip","browser_download_url":"http://127.0.0.1:{port}/dl/port.zip","size":10}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{port}/dl/huge-sums","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{port}/dl/small-sig","size":128}}]}}"#,
+                            r#"{{"tag_name":"v1.0.0","assets":[{{"name":"dukkangames-port-win64.zip","browser_download_url":"http://127.0.0.1:{port}/dl/port.zip","size":10}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{port}/dl/huge-sums","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{port}/dl/small-sig","size":128}}]}}"#,
                             hs.len()
                         )
                         .into_bytes(),
@@ -1621,7 +1621,7 @@ async fn installer_rejects_oversized_checksums_and_signature_files() {
                     "/repos/Lhbsh12/big-sig/releases/latest" => (
                         "application/json",
                         format!(
-                            r#"{{"tag_name":"v1.0.0","assets":[{{"name":"dukkan-port-win64.zip","browser_download_url":"http://127.0.0.1:{port}/dl/port.zip","size":10}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{port}/dl/small-sums","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{port}/dl/huge-sig","size":{}}}]}}"#,
+                            r#"{{"tag_name":"v1.0.0","assets":[{{"name":"dukkangames-port-win64.zip","browser_download_url":"http://127.0.0.1:{port}/dl/port.zip","size":10}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{port}/dl/small-sums","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{port}/dl/huge-sig","size":{}}}]}}"#,
                             ss.len(),
                             hsig.len()
                         )
@@ -1705,9 +1705,9 @@ async fn installer_rejects_replayed_signed_tag_header() {
     let zip_bytes = fs::read(&zip_file).unwrap();
     let zip_sha = sha256_hex(&zip_bytes);
 
-    // Validly signed SHA256SUMS.txt for v0.1.1-dukkan.1, replayed against API claiming v0.1.1-dukkan.9
+    // Validly signed SHA256SUMS.txt for v0.2.0-dukkangames.1, replayed against API claiming v0.2.0-dukkangames.9
     let replayed_sums = format!(
-        "# Dukkan Port Lhbsh12/dukkan-port v0.1.1-dukkan.1\n{zip_sha}  dukkan-port-win64.zip\n"
+        "# DukkanGames Port Lhbsh12/dukkangames-port v0.2.0-dukkangames.1\n{zip_sha}  dukkangames-port-win64.zip\n"
     )
     .into_bytes();
     let kp = TestKeypair::generate();
@@ -1716,7 +1716,7 @@ async fn installer_rejects_replayed_signed_tag_header() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let release_json = format!(
-        r#"{{"tag_name":"v0.1.1-dukkan.9","assets":[{{"name":"dukkan-port-win64.zip","browser_download_url":"http://127.0.0.1:{port}/dl/port.zip","size":{}}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{port}/dl/sums","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{port}/dl/sig","size":{}}}]}}"#,
+        r#"{{"tag_name":"v0.2.0-dukkangames.9","assets":[{{"name":"dukkangames-port-win64.zip","browser_download_url":"http://127.0.0.1:{port}/dl/port.zip","size":{}}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://127.0.0.1:{port}/dl/sums","size":{}}},{{"name":"SHA256SUMS.txt.sig","browser_download_url":"http://127.0.0.1:{port}/dl/sig","size":{}}}]}}"#,
         zip_bytes.len(),
         replayed_sums.len(),
         replayed_sig.len()
@@ -1734,7 +1734,7 @@ async fn installer_rejects_replayed_signed_tag_header() {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
                 let (ct, body): (&str, Vec<u8>) = match path {
-                    "/repos/Lhbsh12/dukkan-port/releases/latest" => ("application/json", rj.into_bytes()),
+                    "/repos/Lhbsh12/dukkangames-port/releases/latest" => ("application/json", rj.into_bytes()),
                     "/dl/sums" => ("text/plain", sb),
                     "/dl/sig" => ("text/plain", sgb),
                     "/dl/port.zip" => ("application/zip", zb),
@@ -1757,7 +1757,7 @@ async fn installer_rejects_replayed_signed_tag_header() {
     let err = install_verified_port(
         &Client::new(),
         &format!("http://127.0.0.1:{port}"),
-        "Lhbsh12/dukkan-port",
+        "Lhbsh12/dukkangames-port",
         &out_dir,
         &out_dir.join("config.json"),
         "en",

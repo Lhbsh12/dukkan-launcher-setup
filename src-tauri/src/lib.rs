@@ -41,7 +41,7 @@ pub struct DownloaderRuntimeState {
 impl Default for DownloaderRuntimeState {
     fn default() -> Self {
         let client = Client::builder()
-            .user_agent(format!("DukkanSetup/{SETUP_VERSION}"))
+            .user_agent(format!("DukkanGamesLauncher/{SETUP_VERSION}"))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -174,10 +174,10 @@ fn config_save_error_result(path: &str, err: &anyhow::Error) -> ExistingFolderRe
         path: path.to_owned(),
         verified: None,
         message_en: format!(
-            "Could not save your game folder settings ({err}). Make sure Dukkan Port is closed and try again."
+            "Could not save your game folder settings ({err}). Make sure DukkanGames Port is closed and try again."
         ),
         message_ar:
-            "تعذر حفظ إعدادات مجلد اللعبة. تأكد من إغلاق مشغّل دكّان بورت ثم حاول مجدداً."
+            "تعذر حفظ إعدادات مجلد اللعبة. تأكد من إغلاق مشغّل دكّان الألعاب بورت ثم حاول مجدداً."
                 .to_owned(),
     }
 }
@@ -382,7 +382,7 @@ where
         verified: None,
         message_en: "Game folder saved! Offline mode — files were not verified online because the update server could not be reached."
             .to_owned(),
-        message_ar: "تم حفظ مجلد اللعبة! (لم يتم الفحص عبر الإنترنت لتعذر الوصول للخادم حالياً) — يمكنك المتابعة وتشغيل دكّان بورت.".to_owned(),
+        message_ar: "تم حفظ مجلد اللعبة! (لم يتم الفحص عبر الإنترنت لتعذر الوصول للخادم حالياً) — يمكنك المتابعة وتشغيل دكّان الألعاب بورت.".to_owned(),
     }
 }
 
@@ -501,8 +501,10 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
         cached_code_prefix: cached.as_ref().map(|c| c.code_prefix.clone()),
         cached_activated_at: cached.as_ref().map(|c| c.activated_at.clone()),
         cached_release_repo: cached.as_ref().map(|c| {
-            // Upgrade legacy cached repo pointers automatically to dukkan-port
-            if c.release.repo.eq_ignore_ascii_case("Lhbsh12/dukkan-whiskey") {
+            // Upgrade legacy cached repo pointers automatically to dukkangames-port
+            if c.release.repo.eq_ignore_ascii_case("Lhbsh12/dukkan-whiskey")
+                || c.release.repo.eq_ignore_ascii_case("Lhbsh12/dukkan-port")
+            {
                 DEFAULT_PORT_REPO.to_owned()
             } else {
                 c.release.repo.clone()
