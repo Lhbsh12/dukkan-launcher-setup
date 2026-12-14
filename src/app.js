@@ -372,7 +372,10 @@ async function runPreflightForSelected() {
       targetDir: state.selectedGameDir,
     });
     strip.innerHTML = '';
-    for (const c of report.checks.filter((x) => ['os', 'gpu', 'vcpp', 'filesystem', 'disk_space'].includes(x.id)).slice(0, 3)) {
+    const visibleChecks = report.checks.filter(
+      (x) => ['os', 'gpu', 'vcpp', 'disk_space'].includes(x.id) || (x.id === 'filesystem' && x.level !== 'green')
+    );
+    for (const c of visibleChecks) {
       const div = document.createElement('div');
       const cls = c.level === 'green' ? 'ok' : c.level === 'yellow' ? 'warn' : 'bad';
       div.className = `check-pill ${cls}`;
@@ -406,6 +409,18 @@ async function runPreflightForSelected() {
     if (blocking) {
       state.preflightOk = false;
       setBanner('preflightStatus', state.lang === 'ar' ? blocking.detailAr : blocking.detailEn, 'err');
+      if (blocking.actionUrl) {
+        const banner = $('preflightStatus');
+        const linkBtn = document.createElement('button');
+        linkBtn.type = 'button';
+        linkBtn.className = 'link-subtle';
+        linkBtn.style.marginInlineStart = '8px';
+        const label = (state.lang === 'ar' ? blocking.actionLabelAr : blocking.actionLabelEn) || 'Download ↗';
+        linkBtn.textContent = `${label} ↗`;
+        linkBtn.addEventListener('click', () => invoke('open_external_url', { url: blocking.actionUrl }));
+        banner.appendChild(document.createTextNode(' '));
+        banner.appendChild(linkBtn);
+      }
     } else {
       state.preflightOk = Boolean(report.canProceed);
       setBanner('preflightStatus', '');
@@ -719,6 +734,8 @@ function wireEvents() {
   $('btnRetryPort').addEventListener('click', () => void installPortStep());
 
   $('btnCloseSetup').addEventListener('click', async () => {
+    const btn = $('btnCloseSetup');
+    btn.disabled = true;
     audioCtrl.stopAll(150);
     try {
       await invoke('finalize_port_config', {
@@ -732,6 +749,8 @@ function wireEvents() {
   });
 
   $('btnLaunchPort').addEventListener('click', async () => {
+    const btn = $('btnLaunchPort');
+    btn.disabled = true;
     audioCtrl.stopAll(200);
     try {
       await invoke('finalize_port_config', {
@@ -742,6 +761,7 @@ function wireEvents() {
       });
       await getCurrentWindow().close();
     } catch (err) {
+      btn.disabled = false;
       setBanner('portStatusBanner', String(err), 'err');
     }
   });
@@ -755,7 +775,9 @@ function wireEvents() {
     } catch (err) {
       btn.disabled = false;
       $('txtSetupUpdate').textContent = t('updateSetup', { ver: state.setupUpdate?.latestVersion || '' });
-      setBanner('activationStatus', String(err), 'err');
+      const stepBanners = { 2: 'activationStatus', 3: 'preflightStatus', 4: 'downloadStatus', 5: 'portStatusBanner' };
+      if (!stepBanners[state.step]) goStep(2);
+      setBanner(stepBanners[state.step] || 'activationStatus', String(err), 'err');
     }
   });
 }

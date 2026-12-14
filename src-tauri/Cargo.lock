@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "dukkan-setup"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "futures-util",

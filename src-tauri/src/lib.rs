@@ -486,7 +486,7 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
     let config_path = default_port_config_path();
     let saved_cfg = load_saved_port_config_primary(&config_path);
     let audio_muted = saved_cfg.as_ref().is_some_and(|c| c.audio_muted);
-    let drives = list_fixed_drives(0);
+    let drives = list_fixed_drives(225 * 1024 * 1024 * 1024);
     let default_drive_game = drives
         .iter()
         .find(|d| d.recommended)

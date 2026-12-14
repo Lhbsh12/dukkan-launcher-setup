@@ -229,7 +229,7 @@ body {
 .art-card-shade {
   position: absolute;
   inset: 0;
-  background: linear-gradient(180deg, rgba(6, 11, 22, 0.12) 0%, rgba(6, 11, 22, 0.88) 100%);
+  background: linear-gradient(180deg, rgba(6, 11, 22, 0.12) 0%, rgba(6, 11, 22, 0.94) 100%);
 }
 
 .art-card-copy {
@@ -575,8 +575,8 @@ body {
 /* Step 3 Checks & Clickable Drive Grid */
 .checks-strip {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
 }
 
 .check-pill {
@@ -584,12 +584,16 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 7px 10px;
+  padding: 5px 9px;
   border-radius: 9px;
   background: var(--glass);
   border: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 700;
+}
+
+.check-pill:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
 }
 
 .check-pill.ok {

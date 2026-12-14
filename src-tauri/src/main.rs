@@ -630,8 +630,14 @@ fn open_external_url(url: String) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|_| {
+        .setup(|app| {
             cleanup_old_setup_binary();
+            if let Some(cfg) = app.config().app.windows.first() {
+                let builder = tauri::WebviewWindowBuilder::from_config(app, cfg)?;
+                #[cfg(windows)]
+                let builder = builder.additional_browser_args("--autoplay-policy=no-user-gesture-required");
+                builder.build()?;
+            }
             Ok(())
         })
         .manage(DownloaderRuntimeState::default())
