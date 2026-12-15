@@ -191,9 +191,18 @@ pub fn default_port_receipt_path() -> PathBuf {
 }
 
 pub fn sync_receipt_to_port_cache(receipt: &ActivationReceipt) -> Result<()> {
+    let dest = default_port_receipt_path();
+    let incoming_signed = receipt
+        .ed25519_sig
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    // Never clobber an existing Port receipt with a legacy cached receipt that lacks ed25519Sig.
+    if !incoming_signed && dest.is_file() {
+        return Ok(());
+    }
     let mut encoded = serde_json::to_vec_pretty(receipt)?;
     encoded.push(b'\n');
-    atomic_write_bytes(&default_port_receipt_path(), &encoded)
+    atomic_write_bytes(&dest, &encoded)
 }
 
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
