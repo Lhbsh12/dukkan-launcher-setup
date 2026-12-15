@@ -24,6 +24,14 @@ jobs:
           node-version: "24"
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies and target artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri"
+          prefix-key: "v1-msvc"
 
       - name: Verify Manifest v2 tests
         run: node --test tools/manifest/manifest.test.mjs
