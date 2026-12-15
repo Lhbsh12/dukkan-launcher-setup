@@ -643,16 +643,39 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn set_webview_zoom(window: tauri::WebviewWindow, factor: f64) -> Result<(), String> {
+    if !factor.is_finite() {
+        return Err("Invalid zoom factor".to_owned());
+    }
+    let clamped = factor.clamp(0.5, 1.0);
+    window.set_zoom(clamped).map_err(|e| e.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             cleanup_old_setup_binary();
             if let Some(cfg) = app.config().app.windows.first() {
-                let builder = tauri::WebviewWindowBuilder::from_config(app, cfg)?;
+                let (mut target_w, mut target_h) = (960.0_f64, 600.0_f64);
+                if let Ok(Some(mon)) = app.primary_monitor() {
+                    let scale = mon.scale_factor().max(1.0);
+                    let logical_w = mon.size().width as f64 / scale;
+                    let logical_h = mon.size().height as f64 / scale;
+                    target_w = target_w.min((logical_w - 32.0).max(640.0));
+                    target_h = target_h.min((logical_h - 48.0).max(420.0));
+                }
+                let builder = tauri::WebviewWindowBuilder::from_config(app, cfg)?
+                    .inner_size(target_w, target_h)
+                    .center()
+                    .zoom_hotkeys_enabled(false);
                 #[cfg(windows)]
-                let builder = builder.additional_browser_args("--autoplay-policy=no-user-gesture-required");
-                builder.build()?;
+                let builder = builder.additional_browser_args(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
+                );
+                let win = builder.build()?;
+                let _ = win.set_zoom(1.0);
             }
             Ok(())
         })
@@ -663,6 +686,7 @@ fn main() {
             derive_target_layout,
             get_audio_muted,
             set_audio_muted,
+            set_webview_zoom,
             check_setup_update,
             install_setup_update,
             read_clipboard_text,

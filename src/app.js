@@ -824,7 +824,52 @@ function wireEvents() {
   });
 }
 
+const DESIGN_WIDTH = 960;
+const DESIGN_HEIGHT = 600;
+let appliedZoom = 1;
+let zoomSyncInFlight = false;
+let zoomSyncPending = false;
+
+async function syncViewportScale() {
+  if (zoomSyncInFlight) {
+    zoomSyncPending = true;
+    return;
+  }
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  if (!vw || !vh) return;
+  const baseW = vw * appliedZoom;
+  const baseH = vh * appliedZoom;
+  const rawScale = Math.min(1, baseW / DESIGN_WIDTH, baseH / DESIGN_HEIGHT);
+  const target =
+    baseW >= DESIGN_WIDTH - 2 && baseH >= DESIGN_HEIGHT - 2
+      ? 1
+      : Math.max(0.5, Math.min(1, Math.floor(rawScale * 1000) / 1000));
+  if (Math.abs(target - appliedZoom) < 0.005) return;
+
+  const prev = appliedZoom;
+  appliedZoom = target;
+  zoomSyncInFlight = true;
+  try {
+    await invoke('set_webview_zoom', { factor: target });
+  } catch {
+    appliedZoom = prev;
+    document.documentElement.style.zoom = String(target);
+    appliedZoom = target;
+  } finally {
+    zoomSyncInFlight = false;
+    if (zoomSyncPending) {
+      zoomSyncPending = false;
+      window.requestAnimationFrame(() => void syncViewportScale());
+    }
+  }
+}
+
 async function init() {
+  void syncViewportScale();
+  window.addEventListener('resize', () => void syncViewportScale());
+  window.setTimeout(() => void syncViewportScale(), 120);
+
   await loadLocales();
   state.wizard = await invoke('get_initial_state');
   state.lang = state.wizard?.detectedLocale === 'ar' ? 'ar' : 'en';
