@@ -190,20 +190,223 @@ pub fn save_port_config(
     save_port_config_full(config_path, language, game_path, None)
 }
 
+fn has_saved_game_data(data_dir: &Path) -> bool {
+    if data_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let saves = data_dir.join("7952987A").join("saves");
+    if !saves.is_dir() {
+        return false;
+    }
+    let mut stack = vec![saves];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                return true;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+fn collect_zip_entries_recursive(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            collect_zip_entries_recursive(root, &path, out)?;
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((format!("saves/{rel}"), path));
+        }
+    }
+    Ok(())
+}
+
+fn write_saves_zip(saves_dir: &Path, dest_zip: &Path) -> Result<usize> {
+    let mut files = Vec::new();
+    collect_zip_entries_recursive(saves_dir, saves_dir, &mut files)?;
+    if files.is_empty() {
+        return Ok(0);
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let parent = dest_zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = zip::ZipWriter::new(&mut tmp);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, src_path) in &files {
+            writer.start_file(name, opts)?;
+            let mut src = File::open(src_path)?;
+            std::io::copy(&mut src, &mut writer)?;
+        }
+        writer.finish()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(dest_zip)
+        .map_err(|e| e.error)
+        .with_context(|| format!("Saving pre-setup save backup {}", dest_zip.display()))?;
+    Ok(files.len())
+}
+
+fn retain_recent_setup_save_backups(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut backups: Vec<(u128, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("pre-setup-update-") && name.ends_with(".zip")) {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            Some((mtime, name, e.path()))
+        })
+        .collect();
+    if backups.len() <= keep {
+        return;
+    }
+    backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, old) in backups.into_iter().skip(keep) {
+        let _ = fs::remove_file(old);
+    }
+}
+
+pub fn backup_saves_before_setup_extract_with_mirror(
+    candidate_data_dirs: &[PathBuf],
+    mirror_root: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    for raw in candidate_data_dirs {
+        if raw.as_os_str().is_empty() || !has_saved_game_data(raw) {
+            continue;
+        }
+        let canon = fs::canonicalize(raw).unwrap_or_else(|_| raw.clone());
+        if seen.iter().any(|existing| existing == &canon) {
+            continue;
+        }
+        seen.push(canon);
+
+        let saves_dir = raw.join("7952987A").join("saves");
+        let local_backup_dir = raw.join("7952987A").join("save-backups");
+        let mut local_zip = local_backup_dir.join(format!("pre-setup-update-{stamp}.zip"));
+        if local_zip.exists() {
+            for n in 1u32..10_000 {
+                let c = local_backup_dir.join(format!("pre-setup-update-{stamp}-{n}.zip"));
+                if !c.exists() {
+                    local_zip = c;
+                    break;
+                }
+            }
+        }
+        if write_saves_zip(&saves_dir, &local_zip)? == 0 {
+            continue;
+        }
+        retain_recent_setup_save_backups(&local_backup_dir, 5);
+        created.push(local_zip.clone());
+
+        if let Some(mirror_dir) = mirror_root {
+            let mirror_canon = fs::canonicalize(mirror_dir).ok();
+            let local_canon = fs::canonicalize(&local_backup_dir).ok();
+            if mirror_canon.is_none() || mirror_canon != local_canon {
+                fs::create_dir_all(mirror_dir)?;
+                let mut mirror_zip = mirror_dir.join(format!("pre-setup-update-{stamp}.zip"));
+                if mirror_zip.exists() {
+                    for n in 1u32..10_000 {
+                        let c = mirror_dir.join(format!("pre-setup-update-{stamp}-{n}.zip"));
+                        if !c.exists() {
+                            mirror_zip = c;
+                            break;
+                        }
+                    }
+                }
+                let mut tmp = tempfile::NamedTempFile::new_in(mirror_dir)?;
+                let mut src = File::open(&local_zip)?;
+                std::io::copy(&mut src, &mut tmp)?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(&mirror_zip)
+                    .map_err(|e| e.error)
+                    .with_context(|| format!("Writing setup mirror save backup {}", mirror_zip.display()))?;
+                retain_recent_setup_save_backups(mirror_dir, 5);
+                created.push(mirror_zip);
+            }
+        }
+    }
+    Ok(created)
+}
+
+fn read_configured_data_dir(install_dir: &Path) -> Option<PathBuf> {
+    let raw = fs::read(install_dir.join("launcher-config.json")).ok()?;
+    let stripped = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    let parsed: serde_json::Value = serde_json::from_slice(stripped).ok()?;
+    let data_dir = parsed.get("paths")?.get("dataDir")?.as_str()?.trim();
+    (!data_dir.is_empty()).then(|| PathBuf::from(data_dir))
+}
+
 pub fn write_port_portable_launcher_config(install_dir: &Path, game_path: Option<&str>) -> Result<()> {
     let Some(gpath) = game_path.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
     let cfg_file = install_dir.join("launcher-config.json");
-    let mut root: serde_json::Value = fs::read(&cfg_file)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let mut root: serde_json::Value = match fs::read(&cfg_file) {
+        Ok(bytes) => {
+            let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            match serde_json::from_slice(trimmed) {
+                Ok(val) => val,
+                Err(_) => {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis());
+                    let _ = fs::copy(&cfg_file, install_dir.join(format!("launcher-config.corrupt-{ts}.json")));
+                    serde_json::json!({})
+                }
+            }
+        }
+        Err(_) => serde_json::json!({}),
+    };
     let Some(obj) = root.as_object_mut() else {
         return Ok(());
     };
     let engine_exe = install_dir.join("DukkanGamesEngine.exe");
-    let data_dir = install_dir.join("data");
+    let portable_data = install_dir.join("data");
+    let game_data = Path::new(gpath).join("data");
+    let chosen_data = if has_saved_game_data(&portable_data) || !has_saved_game_data(&game_data) {
+        portable_data
+    } else {
+        game_data
+    };
     let cache_dir = install_dir.join("cache");
     let paths_val = obj
         .entry("paths")
@@ -216,12 +419,26 @@ pub fn write_port_portable_launcher_config(install_dir: &Path, game_path: Option
                 serde_json::Value::String(engine_exe.to_string_lossy().into_owned()),
             );
         }
-        paths_obj
-            .entry("dataDir")
-            .or_insert_with(|| serde_json::Value::String(data_dir.to_string_lossy().into_owned()));
-        paths_obj
-            .entry("cacheDir")
-            .or_insert_with(|| serde_json::Value::String(cache_dir.to_string_lossy().into_owned()));
+        let needs_data_dir = paths_obj
+            .get("dataDir")
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| s.trim().is_empty());
+        if needs_data_dir {
+            paths_obj.insert(
+                "dataDir".to_owned(),
+                serde_json::Value::String(chosen_data.to_string_lossy().into_owned()),
+            );
+        }
+        let needs_cache_dir = paths_obj
+            .get("cacheDir")
+            .and_then(|v| v.as_str())
+            .is_none_or(|s| s.trim().is_empty());
+        if needs_cache_dir {
+            paths_obj.insert(
+                "cacheDir".to_owned(),
+                serde_json::Value::String(cache_dir.to_string_lossy().into_owned()),
+            );
+        }
     }
     obj.entry("simpleMode").or_insert(serde_json::Value::Bool(true));
     let mut encoded = serde_json::to_vec_pretty(&root)?;
@@ -495,6 +712,47 @@ pub fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// User data, save, config, cache, mod, or runtime paths that extracting a Port package
+/// must never overwrite, replace, or delete.
+pub fn is_protected_user_path(rel: &Path) -> bool {
+    let mut parts = rel.components();
+    let Some(std::path::Component::Normal(first)) = parts.next() else {
+        return true;
+    };
+    let top = first.to_string_lossy().to_ascii_lowercase();
+    let is_single = parts.next().is_none();
+    if matches!(
+        top.as_str(),
+        "data"
+            | "saves"
+            | "save-backups"
+            | "7952987a"
+            | "cache"
+            | "logs"
+            | "mods"
+            | "webview"
+            | "dlss"
+            | "dlss-int8"
+            | "fsr"
+            | "xess"
+            | "mfg"
+            | "streamline"
+            | "d3d12"
+    ) {
+        return true;
+    }
+    is_single
+        && matches!(
+            top.as_str(),
+            "config.json"
+                | "launcher-config.json"
+                | "activation-receipt.json"
+                | "shader-prep-receipt.json"
+                | "settings.ini"
+                | "bindings.ini"
+        )
+}
+
 pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(dest_dir)?;
     let file = File::open(zip_path)?;
@@ -503,9 +761,21 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
+        if entry.unix_mode().is_some_and(|mode| (mode & 0o170000) == 0o120000) {
+            continue;
+        }
         let enclosed = entry
             .enclosed_name()
             .ok_or_else(|| anyhow!("ZIP archive contains unsafe traversal path: {}", entry.name()))?;
+        if enclosed
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(p) if p.to_string_lossy().contains(':') || p.to_string_lossy().ends_with([' ', '.'])))
+        {
+            continue;
+        }
+        if is_protected_user_path(&enclosed) {
+            continue;
+        }
         let out_path = dest_dir.join(&enclosed);
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
@@ -513,10 +783,6 @@ pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
         }
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
-        }
-        // Preserve existing user config.json if re-installing/updating over existing DukkanGames Port directory
-        if enclosed == Path::new("config.json") && out_path.exists() {
-            continue;
         }
         let parent_dir = out_path.parent().unwrap_or(dest_dir);
         let mut tmp = tempfile::Builder::new()
@@ -916,6 +1182,17 @@ where
         total_bytes: zip_asset.size,
     });
 
+    let mut save_candidates = vec![install_dir.join("data")];
+    if let Some(cfg_data) = read_configured_data_dir(install_dir) {
+        save_candidates.push(cfg_data);
+    }
+    if let Some(gpath) = game_path.map(str::trim).filter(|s| !s.is_empty()) {
+        save_candidates.push(PathBuf::from(gpath).join("data"));
+    }
+    let save_mirror = default_port_install_dir().join("save-backups");
+    backup_saves_before_setup_extract_with_mirror(&save_candidates, Some(&save_mirror))
+        .context("Creating pre-update backup of your existing game saves")?;
+
     let extracted = safe_extract_zip(&part_zip, install_dir)?;
     let _ = fs::remove_file(&part_zip);
 
@@ -1166,6 +1443,67 @@ mod tests {
         let res = safe_extract_zip(&zip_path, &dest);
         assert!(res.is_err());
         assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn safe_extract_zip_never_overwrites_saves_configs_or_mods_and_preserves_bom_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = dir.path().join("Port");
+        let save_file = port
+            .join("data")
+            .join("7952987A")
+            .join("saves")
+            .join("0009000000000001")
+            .join("SARC0001~slot")
+            .join("save.dat");
+        fs::create_dir_all(save_file.parent().unwrap()).unwrap();
+        fs::write(&save_file, b"untouched-save").unwrap();
+        let receipt = port.join("activation-receipt.json");
+        fs::write(&receipt, br#"{"codePrefix":"DKN-TEST"}"#).unwrap();
+        let launcher_cfg = port.join("launcher-config.json");
+        fs::write(
+            &launcher_cfg,
+            "\u{feff}{\"paths\":{\"dataDir\":\"G:\\\\CustomSaves\\\\data\"},\"launch\":{\"console\":\"series-x\"}}",
+        )
+        .unwrap();
+        let mod_file = port.join("mods").join("GTA6_Arabic_Subs.asi");
+        fs::create_dir_all(mod_file.parent().unwrap()).unwrap();
+        fs::write(&mod_file, b"arabic-mod").unwrap();
+
+        let mirror = dir.path().join("LocalMirrorBackups");
+        let backups = backup_saves_before_setup_extract_with_mirror(&[port.join("data")], Some(&mirror)).unwrap();
+        assert_eq!(backups.len(), 2);
+
+        let zip_path = dir.path().join("port-update.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            for (name, bytes) in [
+                ("DukkanGamesPort.exe", b"new-port".as_slice()),
+                ("data/7952987A/saves/0009000000000001/SARC0001~slot/save.dat", b"WIPED".as_slice()),
+                ("saves/slot.dat", b"WIPED".as_slice()),
+                ("activation-receipt.json", b"WIPED".as_slice()),
+                ("launcher-config.json", b"WIPED".as_slice()),
+                ("mods/GTA6_Arabic_Subs.asi", b"WIPED".as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        safe_extract_zip(&zip_path, &port).unwrap();
+        assert_eq!(fs::read(port.join("DukkanGamesPort.exe")).unwrap(), b"new-port");
+        assert_eq!(fs::read(&save_file).unwrap(), b"untouched-save");
+        assert_eq!(fs::read(&receipt).unwrap(), br#"{"codePrefix":"DKN-TEST"}"#);
+        assert_eq!(fs::read(&mod_file).unwrap(), b"arabic-mod");
+
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files")).unwrap();
+        let cfg_after: serde_json::Value =
+            serde_json::from_slice(&fs::read(&launcher_cfg).unwrap()).unwrap();
+        assert_eq!(cfg_after["paths"]["dataDir"], r"G:\CustomSaves\data");
+        assert_eq!(cfg_after["launch"]["console"], "series-x");
     }
 
     #[test]
