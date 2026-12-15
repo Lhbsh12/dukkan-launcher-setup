@@ -24,6 +24,23 @@ fn main() {
     println!("cargo:rerun-if-changed=keys/dukkan-port-release.pub");
     println!("cargo:rerun-if-changed=keys/manifest-signing.pub");
     println!("cargo:rerun-if-env-changed=DUKKAN_SETUP_API_BASE");
+    println!("cargo:rerun-if-env-changed=DUKKAN_ALLOW_NON_MSVC");
+
+    // Guard against shipping a MinGW/gnullvm release binary: webview2-com-sys only links
+    // WebView2LoaderStatic.lib statically under MSVC, falling back to an external
+    // WebView2Loader.dll under GNU/gnullvm which fails on customer PCs.
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let allow_non_msvc = std::env::var("DUKKAN_ALLOW_NON_MSVC").ok().as_deref() == Some("1");
+    if profile == "release" && target_os == "windows" && target_env != "msvc" && !allow_non_msvc {
+        panic!(
+            "Release builds of DukkanGamesLauncher.exe must target x86_64-pc-windows-msvc \
+             so WebView2Loader is statically linked (detected target_env={target_env:?}). \
+             Build via GitHub Actions windows-latest or MSVC toolchain."
+        );
+    }
+
     let api_base = std::env::var("DUKKAN_SETUP_API_BASE")
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_owned())

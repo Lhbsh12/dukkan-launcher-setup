@@ -32,17 +32,26 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
 
-      - name: Build Tauri setup binary (release)
+      - name: Build Tauri setup binary (release, MSVC static WebView2Loader)
         working-directory: src-tauri
         env:
           DUKKAN_SETUP_API_BASE: https://dukkangames.com
-        run: cargo build --release --locked --bin DukkanGamesLauncher
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin DukkanGamesLauncher
 
-      - name: Package DukkanGamesLauncher.exe and SHA256SUMS.txt
+      - name: Package DukkanGamesLauncher.exe and verify standalone PE contract
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item src-tauri/target/release/DukkanGamesLauncher.exe dist/DukkanGamesLauncher.exe -Force
+          Copy-Item src-tauri/target/x86_64-pc-windows-msvc/release/DukkanGamesLauncher.exe dist/DukkanGamesLauncher.exe -Force
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path 'dist/DukkanGamesLauncher.exe'))
+          $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii.Contains('WebView2Loader.dll')) {
+            throw 'FATAL: DukkanGamesLauncher.exe dynamically imports WebView2Loader.dll instead of statically linking WebView2LoaderStatic.lib!'
+          }
+          if (-not $ascii.Contains('PerMonitorV2')) {
+            throw 'FATAL: DukkanGamesLauncher.exe is missing embedded PerMonitorV2 DPI awareness manifest!'
+          }
+          Write-Host "PE check PASSED: static WebView2Loader, PerMonitorV2 manifest embedded ($($bytes.Length) bytes)."
 
       - name: Optional Authenticode signing hook
         if: env.ENABLE_AUTHENTICODE == 'true'
