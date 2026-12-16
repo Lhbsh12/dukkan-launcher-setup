@@ -407,7 +407,7 @@ pub fn write_port_portable_launcher_config(install_dir: &Path, game_path: Option
     } else {
         game_data
     };
-    let cache_dir = install_dir.join("cache");
+    let cache_dir = install_dir.join("cache-v06");
     let paths_val = obj
         .entry("paths")
         .or_insert_with(|| serde_json::json!({}));
@@ -728,6 +728,13 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
             | "save-backups"
             | "7952987a"
             | "cache"
+            | "cache-v06"
+            | "pipelines"
+            | "shaders"
+            | "dstorage"
+            | "dittosr"
+            | "arabic_data"
+            | "bug-reports"
             | "logs"
             | "mods"
             | "webview"
@@ -750,6 +757,9 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
                 | "shader-prep-receipt.json"
                 | "settings.ini"
                 | "bindings.ini"
+                | "options.ini"
+                | "env.ini"
+                | "controls.ini"
         )
 }
 
@@ -1503,7 +1513,157 @@ mod tests {
         let cfg_after: serde_json::Value =
             serde_json::from_slice(&fs::read(&launcher_cfg).unwrap()).unwrap();
         assert_eq!(cfg_after["paths"]["dataDir"], r"G:\CustomSaves\data");
+        assert_eq!(
+            cfg_after["paths"]["cacheDir"],
+            port.join("cache-v06").to_string_lossy().as_ref()
+        );
         assert_eq!(cfg_after["launch"]["console"], "series-x");
+    }
+
+    #[test]
+    fn write_port_portable_launcher_config_defaults_cache_v06_and_preserves_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = dir.path().join("Port");
+        fs::create_dir_all(&port).unwrap();
+
+        // Fresh install without launcher-config.json -> writes cache-v06
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files")).unwrap();
+        let cfg_fresh: serde_json::Value =
+            serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!(
+            cfg_fresh["paths"]["cacheDir"],
+            port.join("cache-v06").to_string_lossy().as_ref()
+        );
+
+        // Empty/whitespace cacheDir -> writes cache-v06
+        fs::write(
+            port.join("launcher-config.json"),
+            r#"{"paths":{"cacheDir":"   "}}"#,
+        )
+        .unwrap();
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files")).unwrap();
+        let cfg_empty: serde_json::Value =
+            serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!(
+            cfg_empty["paths"]["cacheDir"],
+            port.join("cache-v06").to_string_lossy().as_ref()
+        );
+
+        // Existing customer override -> preserved verbatim
+        fs::write(
+            port.join("launcher-config.json"),
+            r#"{"paths":{"cacheDir":"D:\\CustomCache"}}"#,
+        )
+        .unwrap();
+        write_port_portable_launcher_config(&port, Some(r"G:\GTA 6\Game Files")).unwrap();
+        let cfg_override: serde_json::Value =
+            serde_json::from_slice(&fs::read(port.join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!(cfg_override["paths"]["cacheDir"], r"D:\CustomCache");
+    }
+
+    #[test]
+    fn is_protected_user_path_protects_v24_paths_and_allows_engine_binaries() {
+        for protected in [
+            "cache-v06/shaders/shaders.data",
+            "pipelines/created-pipelines.bin",
+            "shaders/shaders.index",
+            "dstorage/dstorage.dll",
+            "dittosr/amd_fidelityfx_dx12.dll",
+            "arabic_data/ar_strings_packed.bin",
+            "bug-reports/dukkan-bug.zip",
+            "mods/arabic_data/ar_strings_packed.bin",
+            "mods/disabled/mod.dll",
+            "options.ini",
+            "env.ini",
+            "controls.ini",
+            "OPTIONS.INI",
+            "Cache-V06/shaders/shaders.data",
+        ] {
+            assert!(
+                is_protected_user_path(Path::new(protected)),
+                "expected protected path: {protected}"
+            );
+        }
+
+        for updatable in [
+            "DukkanGamesEngine.exe",
+            "DukkanGamesEngine-znver5.exe",
+            "DukkanGamesPort.exe",
+            "shader-replace/6_10/abc.compute.dxil",
+            "subdir/options.ini",
+        ] {
+            assert!(
+                !is_protected_user_path(Path::new(updatable)),
+                "expected updatable (non-protected) path: {updatable}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_extract_zip_preserves_v24_protected_files_and_updates_engine_and_shader_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = dir.path().join("Port");
+
+        let protected_fixtures = [
+            ("cache-v06/shaders/shaders.data", b"customer-cache-v06".as_slice()),
+            ("mods/arabic_data/ar_strings_packed.bin", b"customer-arabic".as_slice()),
+            ("mods/disabled/mod.dll", b"customer-disabled-mod".as_slice()),
+            ("dittosr/amd_fidelityfx_dx12.dll", b"customer-dittosr".as_slice()),
+            ("pipelines/blobs.data", b"customer-pipelines".as_slice()),
+            ("shaders/shaders.index", b"customer-shaders".as_slice()),
+            ("dstorage/dstorage.dll", b"customer-dstorage".as_slice()),
+            ("arabic_data/ar_strings_packed.bin", b"customer-root-arabic".as_slice()),
+            ("bug-reports/dukkan-bug.zip", b"customer-bug-report".as_slice()),
+            ("options.ini", b"customer-options".as_slice()),
+            ("env.ini", b"customer-env".as_slice()),
+            ("controls.ini", b"customer-controls".as_slice()),
+        ];
+
+        for (rel, bytes) in protected_fixtures {
+            let p = port.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+        }
+
+        let updatable_fixtures = [
+            ("DukkanGamesEngine.exe", b"new-engine-v061".as_slice()),
+            ("DukkanGamesEngine-znver5.exe", b"new-engine-znver5".as_slice()),
+            ("DukkanGamesPort.exe", b"new-port-v080".as_slice()),
+            ("shader-replace/6_10/abc.compute.dxil", b"new-dxil".as_slice()),
+        ];
+
+        let zip_path = dir.path().join("port-v080.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            for (rel, _) in protected_fixtures {
+                zw.start_file(rel, opts).unwrap();
+                zw.write_all(b"OVERWRITTEN").unwrap();
+            }
+            for (rel, bytes) in updatable_fixtures {
+                zw.start_file(rel, opts).unwrap();
+                zw.write_all(bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        safe_extract_zip(&zip_path, &port).unwrap();
+
+        for (rel, expected) in protected_fixtures {
+            assert_eq!(
+                fs::read(port.join(rel)).unwrap(),
+                expected,
+                "protected file was modified during extraction: {rel}"
+            );
+        }
+        for (rel, expected) in updatable_fixtures {
+            assert_eq!(
+                fs::read(port.join(rel)).unwrap(),
+                expected,
+                "updatable file was not extracted: {rel}"
+            );
+        }
     }
 
     #[test]
