@@ -70,7 +70,7 @@
   "portDownloading": "Downloading verified DukkanGames Port…",
   "portExtracting": "Installing DukkanGames Port & creating shortcuts…",
   "portReadyTitle": "Setup Complete — Ready to Play!",
-  "portReadyDesc": "Desktop shortcut added and Game Files linked automatically.",
+  "portReadyDesc": "Desktop shortcut added and Game Files linked automatically. Stage 1 prepares shaders in DukkanGames Port before Play unlocks; Stage 2 finishes GPU pipelines once on your first launch, with automatic save-file vault protection (%LOCALAPPDATA%\\DukkanGames\\Port).",
   "portRetry": "Retry Install",
   "btnCloseSetup": "Close",
   "btnLaunchPort": "Close & Open GTA 6 in DukkanGames Port ▶",

@@ -88,7 +88,12 @@ jobs:
           RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
           $hash = (Get-FileHash dist/DukkanGamesLauncher.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { 'v2.1.0' }
+          $cargoVersion = $null
+          if (Test-Path 'src-tauri/Cargo.toml') {
+            $cargoMatch = [regex]::Match((Get-Content 'src-tauri/Cargo.toml' -Raw), '(?m)^version\s*=\s*"([^"]+)"')
+            if ($cargoMatch.Success) { $cargoVersion = "v$($cargoMatch.Groups[1].Value)" }
+          }
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } elseif ($cargoVersion) { $cargoVersion } else { 'v2.4.0' }
           $manifest = "# DukkanGames Launcher $($env:GITHUB_REPOSITORY) $tag`n$hash  DukkanGamesLauncher.exe`n"
           [IO.File]::WriteAllText((Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'), $manifest, [Text.UTF8Encoding]::new($false))
           if ($env:RELEASE_SIGNING_PRIVATE_KEY) {

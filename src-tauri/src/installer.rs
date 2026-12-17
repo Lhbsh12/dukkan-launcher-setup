@@ -765,6 +765,19 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
 
 pub fn safe_extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>> {
     fs::create_dir_all(dest_dir)?;
+    let stale_shader_replace = dest_dir.join("shader-replace");
+    match fs::remove_dir_all(&stale_shader_replace) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Removing stale shader-replace directory: {}",
+                    stale_shader_replace.display()
+                )
+            });
+        }
+    }
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file).context("Opening ZIP archive")?;
     let mut extracted = Vec::with_capacity(archive.len());
@@ -1662,6 +1675,57 @@ mod tests {
                 fs::read(port.join(rel)).unwrap(),
                 expected,
                 "updatable file was not extracted: {rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_extract_zip_prunes_stale_shader_replace_when_absent_from_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = dir.path().join("port");
+        let stale_file = port.join("shader-replace/6_10/stale-vodka.dxil");
+        fs::create_dir_all(stale_file.parent().unwrap()).unwrap();
+        fs::write(&stale_file, b"stale-dxil").unwrap();
+
+        let protected_fixtures = [
+            ("data/7952987A/saves/slot0.sav", b"save-data".as_slice()),
+            ("launcher-config.json", br#"{"ok":true}"#.as_slice()),
+            ("mods/sample.mod", b"mod-bytes".as_slice()),
+            ("cache/pipeline.bin", b"old-cache".as_slice()),
+            ("cache-v06/pipeline.bin", b"v06-cache".as_slice()),
+        ];
+        for (rel, content) in protected_fixtures {
+            let p = port.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, content).unwrap();
+        }
+
+        let zip_path = dir.path().join("update.zip");
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("DukkanEngine.exe", options).unwrap();
+            std::io::Write::write_all(&mut zip, b"new-exe").unwrap();
+            zip.finish().unwrap();
+        }
+
+        safe_extract_zip(&zip_path, &port).unwrap();
+
+        assert!(
+            !stale_file.exists(),
+            "stale shader-replace/6_10/stale-vodka.dxil should be removed"
+        );
+        assert!(
+            !port.join("shader-replace").exists(),
+            "stale shader-replace directory should be removed when absent from archive"
+        );
+        assert_eq!(fs::read(port.join("DukkanEngine.exe")).unwrap(), b"new-exe");
+        for (rel, expected) in protected_fixtures {
+            assert_eq!(
+                fs::read(port.join(rel)).unwrap(),
+                expected,
+                "protected path was modified during extraction: {rel}"
             );
         }
     }

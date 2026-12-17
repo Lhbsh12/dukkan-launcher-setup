@@ -70,7 +70,7 @@
   "portDownloading": "جارٍ تحميل نسخة دكّان المفحوصة…",
   "portExtracting": "جارٍ التثبيت وإنشاء اختصار سطح المكتب…",
   "portReadyTitle": "اكتمل التثبيت — كل شيء جاهز للّعب!",
-  "portReadyDesc": "تم إنشاء اختصار على سطح المكتب وربط ملفات اللعبة تلقائياً.",
+  "portReadyDesc": "تم إنشاء اختصار على سطح المكتب وربط ملفات اللعبة تلقائياً. المرحلة 1 تجهّز التظليل (Shaders) داخل DukkanGames Port قبل فتح زر اللعب، والمرحلة 2 تُكمل إعداد رسوميات GPU مرة واحدة عند أول تشغيل، مع حماية تلقائية لملفات الحفظ (%LOCALAPPDATA%\\DukkanGames\\Port).",
   "portRetry": "إعادة المحاولة",
   "btnCloseSetup": "إغلاق",
   "btnLaunchPort": "إغلاق وفتح GTA 6 في DukkanGames Port ◀",
