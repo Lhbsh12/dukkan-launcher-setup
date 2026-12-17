@@ -205,7 +205,7 @@ pub fn sync_receipt_to_port_cache(receipt: &ActivationReceipt) -> Result<()> {
     atomic_write_bytes(&dest, &encoded)
 }
 
-pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_atomic_bytes_with_sync(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -216,7 +216,9 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         .tempfile_in(parent)
         .with_context(|| format!("Creating temp file in {}", parent.display()))?;
     std::io::Write::write_all(&mut tmp, bytes)?;
-    tmp.as_file().sync_all()?;
+    if sync {
+        tmp.as_file().sync_all()?;
+    }
     match tmp.persist(path) {
         Ok(_) => Ok(()),
         Err(persist_err) => {
@@ -231,6 +233,14 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
             Ok(())
         }
     }
+}
+
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_bytes_with_sync(path, bytes, true)
+}
+
+pub fn atomic_write_bytes_unsynced(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_bytes_with_sync(path, bytes, false)
 }
 
 pub fn has_ed25519_signature(receipt: &ActivationReceipt) -> bool {

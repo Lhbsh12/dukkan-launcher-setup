@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.2
+
+- Eliminate Step 4 download speed instability and mutex freezes: decouple disk writes from the shared transfer mutex, remove synchronous `FlushFileBuffers` (`sync_all`) calls from per-chunk checkpoints (async background compact journal flushes), and maintain `O(1)` incremental progress counters across files.
+- Add slow-stream detection and automatic reconnect swapping for sluggish R2 chunk streams while falling back cleanly on genuinely constrained internet connections, increase parallel HTTP/1.1 connections to `12`, and smooth the UI speedometer with a 5-second rolling sample window across files.
+
 ## 2.4.1
 
 - Fix CDN `HTTP 401` downloads when `Setup\activation.json` holds an older pre-Ed25519 receipt while `Port\activation-receipt.json` is already Ed25519-signed (automatically heals and upgrades the Setup receipt cache, or prompts on Step 3 for a one-time refresh if neither file holds an Ed25519 signature).

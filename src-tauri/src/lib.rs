@@ -45,7 +45,10 @@ impl Default for DownloaderRuntimeState {
     fn default() -> Self {
         let client = Client::builder()
             .user_agent(format!("DukkanGamesLauncher/{SETUP_VERSION}"))
-            .pool_max_idle_per_host(16)
+            .http1_only()
+            .pool_max_idle_per_host(24)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
             .tcp_nodelay(true)
             .build()
             .unwrap_or_else(|_| Client::new());

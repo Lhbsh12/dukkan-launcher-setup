@@ -2208,3 +2208,238 @@ async fn http_401_aborts_immediately_without_100pct_progress_or_empty_part_spam(
     assert_eq!(last_evt.stage, "error");
     assert_eq!(last_evt.bytes_done, 0, "Failed repair must report 0 verified bytes, never 100%");
 }
+
+#[tokio::test]
+async fn aborts_slow_stalled_chunk_and_retries_fast_stream() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let payload = deterministic_bytes(77, 384 * 1024);
+    let attempts = Arc::new(AtomicU64::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    let srv_payload = payload.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let p = srv_payload.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let read_n = s.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..read_n]);
+                if req_str.starts_with("HEAD ") {
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", p.len());
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                let mut start = 0usize;
+                let mut end = p.len() - 1;
+                for line in req_str.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                    {
+                        if let Some(rest) = v.trim().strip_prefix("bytes=")
+                            && let Some((a, b)) = rest.split_once('-')
+                        {
+                            start = a.parse().unwrap_or(0);
+                            end = b.parse().unwrap_or(p.len() - 1).min(p.len() - 1);
+                        }
+                    }
+                }
+                let slice = &p[start..=end];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                    p.len(),
+                    slice.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                if n == 1 {
+                    // First GET (after HEAD probe n == 0): dribble slowly under slow_chunk_min_bps
+                    let head_len = 8 * 1024.min(slice.len());
+                    let _ = s.write_all(&slice[..head_len]).await;
+                    let mut pos = head_len;
+                    while pos < slice.len() {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let step = 1024.min(slice.len() - pos);
+                        if s.write_all(&slice[pos..pos + step]).await.is_err() {
+                            break;
+                        }
+                        pos += step;
+                    }
+                } else {
+                    let _ = s.write_all(slice).await;
+                }
+            });
+        }
+    });
+
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.14".to_owned(),
+        total_bytes: payload.len() as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![ManifestFile {
+            path: "bin/slow.bin".to_owned(),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+            critical: true,
+            mirrors: vec![ManifestMirror {
+                url: format!("http://127.0.0.1:{port}/data/slow.bin"),
+                priority: 1,
+            }],
+        }],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = DownloaderConfig {
+        chunk_size: payload.len() as u64,
+        max_concurrency: 1,
+        request_timeout: Duration::from_secs(15),
+        stall_idle_timeout: Duration::from_secs(8),
+        slow_chunk_grace: Duration::from_millis(150),
+        slow_chunk_min_bps: 200_000,
+        backoff_base: Duration::from_millis(5),
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    let t0 = std::time::Instant::now();
+    let out = download_game_data(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        DownloadMode::Full,
+        &cfg,
+        None,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let elapsed = t0.elapsed();
+    srv.abort();
+
+    assert_eq!(out.status, "completed");
+    assert!(out.retry_count >= 1, "Expected slow chunk swap retry");
+    assert!(elapsed < Duration::from_secs(3), "Slow stream must be aborted quickly, took {elapsed:?}");
+    assert_eq!(fs::read(dest.path().join("bin/slow.bin")).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn slow_connection_fallback_completes_when_all_attempts_are_genuinely_slow() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let payload = deterministic_bytes(88, 320 * 1024);
+    let srv_payload = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let p = srv_payload.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let read_n = s.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..read_n]);
+                if req_str.starts_with("HEAD ") {
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", p.len());
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                let mut start = 0usize;
+                let mut end = p.len() - 1;
+                for line in req_str.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                    {
+                        if let Some(rest) = v.trim().strip_prefix("bytes=")
+                            && let Some((a, b)) = rest.split_once('-')
+                        {
+                            start = a.parse().unwrap_or(0);
+                            end = b.parse().unwrap_or(p.len() - 1).min(p.len() - 1);
+                        }
+                    }
+                }
+                let slice = &p[start..=end];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                    p.len(),
+                    slice.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let mut pos = 0usize;
+                while pos < slice.len() {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    let step = 32 * 1024.min(slice.len() - pos);
+                    if s.write_all(&slice[pos..pos + step]).await.is_err() {
+                        break;
+                    }
+                    pos += step;
+                }
+            });
+        }
+    });
+
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.14".to_owned(),
+        total_bytes: payload.len() as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![ManifestFile {
+            path: "bin/rural.bin".to_owned(),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+            critical: true,
+            mirrors: vec![ManifestMirror {
+                url: format!("http://127.0.0.1:{port}/data/rural.bin"),
+                priority: 1,
+            }],
+        }],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = DownloaderConfig {
+        chunk_size: payload.len() as u64,
+        max_concurrency: 1,
+        slow_chunk_grace: Duration::from_millis(25),
+        slow_chunk_min_bps: 50_000_000, // deliberately unreachable floor
+        backoff_base: Duration::from_millis(5),
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    let out = download_game_data(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        DownloadMode::Full,
+        &cfg,
+        None,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    srv.abort();
+
+    assert_eq!(out.status, "completed");
+    assert_eq!(fs::read(dest.path().join("bin/rural.bin")).unwrap(), payload);
+}

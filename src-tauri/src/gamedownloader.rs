@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::{
-    activation::{ActivationReceipt, atomic_write_bytes, encode_receipt_header},
+    activation::{ActivationReceipt, atomic_write_bytes, atomic_write_bytes_unsynced, encode_receipt_header},
     installer::{SETUP_VERSION, check_min_client_version, sha256_file_hex},
     preflight::{
         DiskSpaceProvider, FilesystemChecker, OsSystemProvider, format_gb, is_fat32_or_fat,
@@ -184,6 +184,10 @@ pub struct DownloaderConfig {
     pub backoff_base: Duration,
     pub retries_per_host: u32,
     pub request_timeout: Duration,
+    pub stall_idle_timeout: Duration,
+    pub slow_chunk_grace: Duration,
+    pub slow_chunk_min_bps: u64,
+    pub journal_flush_interval: Duration,
     pub current_client_version: String,
     pub api_base: Option<String>,
     pub activation_receipt: Option<ActivationReceipt>,
@@ -195,12 +199,16 @@ impl Default for DownloaderConfig {
     fn default() -> Self {
         Self {
             chunk_size: DEFAULT_CHUNK_SIZE,
-            max_concurrency: 8,
+            max_concurrency: 12,
             breaker_threshold: 3,
             breaker_cooldown: Duration::from_secs(600),
             backoff_base: Duration::from_secs(1),
             retries_per_host: 3,
-            request_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(15),
+            stall_idle_timeout: Duration::from_secs(8),
+            slow_chunk_grace: Duration::from_secs(6),
+            slow_chunk_min_bps: 512 * 1024,
+            journal_flush_interval: Duration::from_secs(10),
             current_client_version: SETUP_VERSION.to_owned(),
             api_base: Some(crate::activation::DEFAULT_API_BASE.to_owned()),
             activation_receipt: None,
@@ -726,6 +734,12 @@ pub fn save_journal(target_dir: &Path, journal: &mut DownloadStateJournal) -> Re
     atomic_write_bytes(&journal_path(target_dir), &encoded)
 }
 
+fn save_journal_checkpoint(target_dir: &Path, journal: &mut DownloadStateJournal) -> Result<()> {
+    journal.updated_at_ms = now_unix_ms();
+    let encoded = serde_json::to_vec(journal)?;
+    atomic_write_bytes_unsynced(&journal_path(target_dir), &encoded)
+}
+
 pub fn journal_committed_bytes(journal: &DownloadStateJournal) -> u64 {
     journal.files.values().map(|f| f.bytes_committed.min(f.size)).sum()
 }
@@ -913,19 +927,91 @@ async fn probe_host_alive(client: &Client, url: &str, receipt: Option<&Activatio
     }
 }
 
+/// Smooth cross-file throughput estimator backed by a 5-second sliding sample window.
+pub struct SpeedEstimator {
+    samples: VecDeque<(Instant, u64)>,
+    rolling_window: Duration,
+    ema_bps: f64,
+    last_eval_at: Instant,
+    started_at: Instant,
+}
+
+impl Default for SpeedEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpeedEstimator {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            samples: VecDeque::new(),
+            rolling_window: Duration::from_secs(5),
+            ema_bps: 0.0,
+            last_eval_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+            started_at: now,
+        }
+    }
+
+    pub fn record_and_sample(&mut self, bytes: u64, force_eval: bool) -> Option<u64> {
+        let now = Instant::now();
+        if bytes > 0 {
+            self.samples.push_back((now, bytes));
+        }
+        if let Some(cutoff) = now.checked_sub(self.rolling_window) {
+            while self.samples.front().is_some_and(|(ts, _)| *ts < cutoff) {
+                self.samples.pop_front();
+            }
+        }
+        if !force_eval && now.duration_since(self.last_eval_at) < Duration::from_millis(250) {
+            return None;
+        }
+        let window_bytes: u64 = self.samples.iter().map(|(_, b)| *b).sum();
+        if window_bytes == 0 {
+            self.ema_bps *= 0.5;
+            self.last_eval_at = now;
+            return Some(self.current_bps());
+        }
+        let earliest = self
+            .samples
+            .front()
+            .map(|(ts, _)| *ts)
+            .unwrap_or(self.started_at);
+        let elapsed_s = now
+            .duration_since(earliest)
+            .as_secs_f64()
+            .clamp(0.25, self.rolling_window.as_secs_f64());
+        let rolling_bps = (window_bytes as f64) / elapsed_s;
+        self.ema_bps = if self.ema_bps <= 1.0 {
+            rolling_bps
+        } else {
+            self.ema_bps * 0.75 + rolling_bps * 0.25
+        };
+        self.last_eval_at = now;
+        Some(self.current_bps())
+    }
+
+    pub fn current_bps(&self) -> u64 {
+        self.ema_bps.round().max(0.0) as u64
+    }
+}
+
 struct SharedTransferState<'a, F: FnMut(DownloadProgressEvent)> {
-    pfile: File,
     journal: &'a mut DownloadStateJournal,
-    selected_paths: &'a BTreeSet<String>,
+    other_files_committed: u64,
+    file_completed_bytes: u64,
+    file_in_progress_bytes: u64,
     pool: &'a mut HostHealthPool,
     bytes_transferred: &'a mut u64,
     mirror_switches: &'a mut u32,
     retry_count: &'a mut u32,
     last_host_used: &'a mut String,
-    rate_window_start: Instant,
-    rate_window_bytes: u64,
-    smoothed_speed_bps: f64,
+    speed: &'a mut SpeedEstimator,
+    last_progress_emit: Instant,
     last_journal_save: Instant,
+    journal_dirty: bool,
+    pending_checkpoint: Option<tokio::task::JoinHandle<()>>,
     on_progress: &'a mut F,
 }
 
@@ -946,6 +1032,7 @@ fn write_game_meta(target_dir: &Path, manifest: &GameManifestV2) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transfer_single_chunk<F>(
     chunk_idx: u64,
     mf: &ManifestFile,
@@ -959,6 +1046,7 @@ async fn transfer_single_chunk<F>(
     client: &Client,
     cfg: &DownloaderConfig,
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    pfile: &std::sync::Mutex<File>,
     shared: &tokio::sync::Mutex<SharedTransferState<'_, F>>,
 ) -> std::result::Result<(), ChunkTransferError>
 where
@@ -991,12 +1079,14 @@ where
         let mirror = &mirrors[m_idx];
         let host_key = HostHealthPool::host_key(&mirror.url);
 
-        let (cooled, need_probe) = {
+        let (cooled, need_probe) = if mirrors.len() > 1 {
             let guard = shared.lock().await;
             (
                 guard.pool.is_in_cooldown(&host_key),
                 guard.pool.needs_half_open_probe(&host_key),
             )
+        } else {
+            (false, false)
         };
 
         if cooled {
@@ -1023,11 +1113,16 @@ where
         }
 
         let mut host_succeeded = false;
-        for retry in 0..cfg.retries_per_host {
+        let max_slow_swaps: u32 = if mirrors.len() > 1 { 1 } else { 2 };
+        let mut hard_errors: u32 = 0;
+        let mut slow_swaps: u32 = 0;
+        let mut pending_sleep: Option<Duration> = None;
+
+        while hard_errors < cfg.retries_per_host {
             if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
                 return Err(ChunkTransferError::Aborted);
             }
-            if retry > 0 {
+            if let Some(delay) = pending_sleep.take() {
                 {
                     let mut guard = shared.lock().await;
                     *guard.retry_count = guard.retry_count.saturating_add(1);
@@ -1037,7 +1132,7 @@ where
                     _ = crate::wait_for_cancel(cancel_flag) => {
                         return Err(ChunkTransferError::Aborted);
                     }
-                    _ = tokio::time::sleep(backoff_with_jitter(cfg.backoff_base, retry - 1)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
             }
 
@@ -1067,19 +1162,31 @@ where
                         unauthorized_err = Some(format!("HTTP 401 Unauthorized from {host_key}"));
                         break;
                     }
-                    let mut guard = shared.lock().await;
-                    let tripped = guard.pool.record_failure(&host_key);
-                    if tripped || status_u16 == 404 || status_u16 == 403 {
+                    let tripped = if mirrors.len() > 1 {
+                        let mut guard = shared.lock().await;
+                        guard.pool.record_failure(&host_key)
+                    } else {
+                        false
+                    };
+                    hard_errors = hard_errors.saturating_add(1);
+                    if tripped || status_u16 == 404 || status_u16 == 403 || hard_errors >= cfg.retries_per_host {
                         break;
                     }
+                    pending_sleep = Some(backoff_with_jitter(cfg.backoff_base, hard_errors - 1));
                     continue;
                 }
                 Ok(Err(_)) | Err(_) => {
-                    let mut guard = shared.lock().await;
-                    let tripped = guard.pool.record_failure(&host_key);
-                    if tripped {
+                    let tripped = if mirrors.len() > 1 {
+                        let mut guard = shared.lock().await;
+                        guard.pool.record_failure(&host_key)
+                    } else {
+                        false
+                    };
+                    hard_errors = hard_errors.saturating_add(1);
+                    if tripped || hard_errors >= cfg.retries_per_host {
                         break;
                     }
+                    pending_sleep = Some(backoff_with_jitter(cfg.backoff_base, hard_errors - 1));
                     continue;
                 }
             };
@@ -1088,21 +1195,21 @@ where
             let mut stream = resp.bytes_stream();
 
             let mut stream_err = false;
-            // If server ignored Range and returned 200 OK, its stream begins at byte 0.
+            let mut slow_stream_abort = false;
             let mut stream_position = if is_full_body_fallback { 0u64 } else { req_start };
             let mut bytes_since_space_check = 0u64;
-            let mut last_progress_at = Instant::now() - Duration::from_secs(1);
+            let attempt_started = Instant::now();
+            let mut attempt_bytes = 0u64;
+            let read_idle_timeout = cfg.request_timeout.min(cfg.stall_idle_timeout).max(Duration::from_millis(50));
+            let disable_slow_abort = slow_swaps >= max_slow_swaps;
 
             loop {
                 let next_res = tokio::select! {
                     biased;
                     _ = crate::wait_for_cancel(cancel_flag) => {
-                        let mut guard = shared.lock().await;
-                        let _ = guard.pfile.flush();
-                        let _ = save_journal(target_dir, guard.journal);
                         return Err(ChunkTransferError::Aborted);
                     }
-                    res = tokio::time::timeout(cfg.request_timeout, stream.next()) => res,
+                    res = tokio::time::timeout(read_idle_timeout, stream.next()) => res,
                 };
                 let Some(next_item) = (match next_res {
                     Ok(opt) => opt,
@@ -1114,9 +1221,6 @@ where
                     break;
                 };
                 if cancel_flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
-                    let mut guard = shared.lock().await;
-                    let _ = guard.pfile.flush();
-                    let _ = save_journal(target_dir, guard.journal);
                     return Err(ChunkTransferError::Aborted);
                 }
                 match next_item {
@@ -1153,16 +1257,14 @@ where
                         }
 
                         let write_pos = chunk_start + chunk_offset;
-                        let should_emit = last_progress_at.elapsed() >= Duration::from_millis(160)
-                            || (chunk_offset + written_now) >= chunk_total_len;
-
                         {
-                            let mut guard = shared.lock().await;
-                            guard
-                                .pfile
+                            let mut fguard = pfile
+                                .lock()
+                                .map_err(|e| ChunkTransferError::NetworkOrServer(format!("File lock poisoned: {e}")))?;
+                            fguard
                                 .seek(SeekFrom::Start(write_pos))
                                 .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
-                            guard.pfile.write_all(write_slice).map_err(|e| {
+                            fguard.write_all(write_slice).map_err(|e| {
                                 let wrapped = anyhow!(e);
                                 if is_storage_full_error(&wrapped) {
                                     ChunkTransferError::DiskFull {
@@ -1172,54 +1274,63 @@ where
                                     ChunkTransferError::NetworkOrServer(wrapped.to_string())
                                 }
                             })?;
+                        }
 
-                            chunk_offset += written_now;
-                            stream_position += written_now;
-                            *guard.bytes_transferred = guard.bytes_transferred.saturating_add(written_now);
-                            guard.rate_window_bytes = guard.rate_window_bytes.saturating_add(written_now);
+                        chunk_offset += written_now;
+                        stream_position += written_now;
+                        attempt_bytes = attempt_bytes.saturating_add(written_now);
 
-                            if let Some(entry) = guard.journal.files.get_mut(&mf.path) {
+                        {
+                            let mut guard = shared.lock().await;
+                            let state = &mut *guard;
+                            *state.bytes_transferred = state.bytes_transferred.saturating_add(written_now);
+                            if let Some(entry) = state.journal.files.get_mut(&mf.path) {
                                 entry.status = FileJournalStatus::Partial;
-                                entry.chunk_progress.insert(chunk_idx, chunk_offset);
-                                entry.bytes_committed = entry
-                                    .completed_chunks
-                                    .iter()
-                                    .map(|&idx| {
-                                        let s = idx * chunk_size;
-                                        let e = ((idx + 1) * chunk_size).min(mf.size);
-                                        e - s
-                                    })
-                                    .sum::<u64>()
-                                    .saturating_add(entry.chunk_progress.values().copied().sum::<u64>());
+                                let prev_prog = entry.chunk_progress.insert(chunk_idx, chunk_offset).unwrap_or(0);
+                                state.file_in_progress_bytes = state
+                                    .file_in_progress_bytes
+                                    .saturating_sub(prev_prog)
+                                    .saturating_add(chunk_offset);
+                                entry.bytes_committed = state
+                                    .file_completed_bytes
+                                    .saturating_add(state.file_in_progress_bytes)
+                                    .min(mf.size);
+                                state.journal_dirty = true;
                             }
 
-                            if guard.last_journal_save.elapsed() >= Duration::from_secs(4) {
-                                let _ = save_journal(target_dir, guard.journal);
-                                guard.last_journal_save = Instant::now();
+                            if state.journal_dirty
+                                && state.last_journal_save.elapsed() >= cfg.journal_flush_interval
+                                && state.pending_checkpoint.as_ref().is_none_or(|h| h.is_finished())
+                            {
+                                let mut snap = state.journal.clone();
+                                let dir_clone = target_dir.to_path_buf();
+                                state.journal_dirty = false;
+                                state.last_journal_save = Instant::now();
+                                state.pending_checkpoint = Some(tokio::task::spawn_blocking(move || {
+                                    let _ = save_journal_checkpoint(&dir_clone, &mut snap);
+                                }));
                             }
 
+                            let chunk_finished_now = chunk_offset >= chunk_total_len;
+                            let sampled = state.speed.record_and_sample(written_now, false);
+                            let should_emit = sampled.is_some()
+                                && (state.last_progress_emit.elapsed() >= Duration::from_millis(200)
+                                    || chunk_finished_now);
                             if should_emit {
-                                let elapsed = guard.rate_window_start.elapsed();
-                                if elapsed >= Duration::from_millis(450) {
-                                    let inst_bps = (guard.rate_window_bytes as f64) / elapsed.as_secs_f64();
-                                    guard.smoothed_speed_bps = if guard.smoothed_speed_bps <= 1.0 {
-                                        inst_bps
-                                    } else {
-                                        guard.smoothed_speed_bps * 0.65 + inst_bps * 0.35
-                                    };
-                                    guard.rate_window_bytes = 0;
-                                    guard.rate_window_start = Instant::now();
-                                }
-                                let speed_bps = guard.smoothed_speed_bps.round().max(0.0) as u64;
-                                let committed =
-                                    journal_committed_bytes_selected(guard.journal, guard.selected_paths);
+                                let speed_bps = state.speed.current_bps();
+                                let committed = state.other_files_committed.saturating_add(
+                                    state
+                                        .file_completed_bytes
+                                        .saturating_add(state.file_in_progress_bytes)
+                                        .min(mf.size),
+                                );
                                 let remaining_bytes = total_manifest_bytes.saturating_sub(committed);
                                 let eta_seconds = if speed_bps > 1024 {
                                     Some(remaining_bytes / speed_bps)
                                 } else {
                                     None
                                 };
-                                (guard.on_progress)(DownloadProgressEvent {
+                                (state.on_progress)(DownloadProgressEvent {
                                     current_file: mf.path.clone(),
                                     files_done,
                                     files_total,
@@ -1230,12 +1341,26 @@ where
                                     speed_bps,
                                     eta_seconds,
                                 });
-                                last_progress_at = Instant::now();
+                                state.last_progress_emit = Instant::now();
                             }
                         }
 
                         if chunk_offset >= chunk_total_len {
                             break;
+                        }
+
+                        if !disable_slow_abort
+                            && cfg.slow_chunk_min_bps > 0
+                            && attempt_started.elapsed() >= cfg.slow_chunk_grace
+                            && (chunk_total_len - chunk_offset) >= 256 * 1024
+                        {
+                            let elapsed_s = attempt_started.elapsed().as_secs_f64().max(0.001);
+                            let avg_bps = (attempt_bytes as f64) / elapsed_s;
+                            if avg_bps < cfg.slow_chunk_min_bps as f64 {
+                                slow_stream_abort = true;
+                                stream_err = true;
+                                break;
+                            }
                         }
                     }
                     Err(_) => {
@@ -1248,42 +1373,52 @@ where
             if !stream_err && chunk_offset >= chunk_total_len {
                 host_succeeded = true;
                 let mut guard = shared.lock().await;
-                let _ = guard.pfile.flush();
-                guard.pool.record_success(&host_key);
-                if !guard.last_host_used.is_empty()
-                    && *guard.last_host_used != mirror.url
-                    && !HostHealthPool::host_key(guard.last_host_used).eq_ignore_ascii_case(&host_key)
+                let state = &mut *guard;
+                state.pool.record_success(&host_key);
+                if !state.last_host_used.is_empty()
+                    && *state.last_host_used != mirror.url
+                    && !HostHealthPool::host_key(state.last_host_used).eq_ignore_ascii_case(&host_key)
                 {
-                    *guard.mirror_switches = guard.mirror_switches.saturating_add(1);
+                    *state.mirror_switches = state.mirror_switches.saturating_add(1);
                 }
-                *guard.last_host_used = mirror.url.clone();
+                *state.last_host_used = mirror.url.clone();
 
-                if let Some(entry) = guard.journal.files.get_mut(&mf.path) {
-                    entry.chunk_progress.remove(&chunk_idx);
+                if let Some(entry) = state.journal.files.get_mut(&mf.path) {
+                    let prev_prog = entry.chunk_progress.remove(&chunk_idx).unwrap_or(0);
+                    state.file_in_progress_bytes = state.file_in_progress_bytes.saturating_sub(prev_prog);
                     if !entry.completed_chunks.contains(&chunk_idx) {
                         entry.completed_chunks.push(chunk_idx);
                         entry.completed_chunks.sort_unstable();
+                        state.file_completed_bytes = state.file_completed_bytes.saturating_add(chunk_total_len);
                     }
-                    entry.bytes_committed = entry
-                        .completed_chunks
-                        .iter()
-                        .map(|&idx| {
-                            let s = idx * chunk_size;
-                            let e = ((idx + 1) * chunk_size).min(mf.size);
-                            e - s
-                        })
-                        .sum::<u64>()
-                        .saturating_add(entry.chunk_progress.values().copied().sum::<u64>());
+                    entry.bytes_committed = state
+                        .file_completed_bytes
+                        .saturating_add(state.file_in_progress_bytes)
+                        .min(mf.size);
+                    state.journal_dirty = true;
                 }
-                let _ = save_journal(target_dir, guard.journal);
                 chunk_done = true;
                 break;
+            } else if slow_stream_abort {
+                slow_swaps = slow_swaps.saturating_add(1);
+                if mirrors.len() > 1 && slow_swaps >= max_slow_swaps {
+                    let mut guard = shared.lock().await;
+                    let _ = guard.pool.record_failure(&host_key);
+                    break;
+                }
+                pending_sleep = Some(backoff_with_jitter(Duration::from_millis(80), slow_swaps.saturating_sub(1)));
             } else {
-                // Persist any partial mid-chunk progress before retrying or switching mirror
-                let mut guard = shared.lock().await;
-                let _ = guard.pfile.flush();
-                let _ = save_journal(target_dir, guard.journal);
-                let _ = guard.pool.record_failure(&host_key);
+                let tripped = if mirrors.len() > 1 {
+                    let mut guard = shared.lock().await;
+                    guard.pool.record_failure(&host_key)
+                } else {
+                    false
+                };
+                hard_errors = hard_errors.saturating_add(1);
+                if tripped || hard_errors >= cfg.retries_per_host {
+                    break;
+                }
+                pending_sleep = Some(backoff_with_jitter(cfg.backoff_base, hard_errors - 1));
             }
         }
 
@@ -1327,6 +1462,7 @@ async fn download_single_file_resumable<F>(
     retry_count: &mut u32,
     last_host_used: &mut String,
     quarantined_files: &mut Vec<String>,
+    speed: &mut SpeedEstimator,
     on_progress: &mut F,
 ) -> std::result::Result<(), ChunkTransferError>
 where
@@ -1472,21 +1608,47 @@ where
             .filter(|idx| !completed_set.contains(idx))
             .collect();
 
+        let (file_completed_bytes, file_in_progress_bytes) = journal
+            .files
+            .get(&mf.path)
+            .map(|e| {
+                let comp: u64 = e
+                    .completed_chunks
+                    .iter()
+                    .map(|&idx| ((idx + 1) * chunk_size).min(mf.size) - (idx * chunk_size))
+                    .sum();
+                let prog: u64 = e.chunk_progress.values().copied().sum();
+                (comp, prog)
+            })
+            .unwrap_or((0, 0));
+
+        let other_files_committed: u64 = journal
+            .files
+            .iter()
+            .filter(|(k, _)| *k != &mf.path && selected_paths.contains(k.as_str()))
+            .map(|(_, f)| f.bytes_committed.min(f.size))
+            .sum();
+
         let round_mirror_offset = mirror_offset;
+        let pfile_sync = std::sync::Mutex::new(pfile);
         {
             let shared = tokio::sync::Mutex::new(SharedTransferState {
-                pfile,
                 journal,
-                selected_paths,
+                other_files_committed,
+                file_completed_bytes,
+                file_in_progress_bytes,
                 pool,
                 bytes_transferred: bytes_transferred_acc,
                 mirror_switches,
                 retry_count,
                 last_host_used,
-                rate_window_start: Instant::now(),
-                rate_window_bytes: 0,
-                smoothed_speed_bps: 0.0,
+                speed,
+                last_progress_emit: Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now),
                 last_journal_save: Instant::now(),
+                journal_dirty: false,
+                pending_checkpoint: None,
                 on_progress,
             });
 
@@ -1506,6 +1668,7 @@ where
                         client,
                         cfg,
                         cancel_flag,
+                        &pfile_sync,
                         &shared,
                     )
                 }))
@@ -1520,15 +1683,23 @@ where
             }
 
             let mut shared_state = shared.into_inner();
-            let flush_res = shared_state.pfile.flush();
-            drop(shared_state.pfile);
+            if let Some(handle) = shared_state.pending_checkpoint.take() {
+                let _ = handle.await;
+            }
+            let flush_res = pfile_sync
+                .into_inner()
+                .map_err(|e| std::io::Error::other(e.to_string()))
+                .and_then(|mut f| f.flush());
+
             if let Some(err) = first_err {
+                let _ = save_journal(target_dir, shared_state.journal);
                 if fs::metadata(&part_path).is_ok_and(|m| m.len() == 0) {
                     let _ = fs::remove_file(&part_path);
                 }
                 return Err(err);
             }
             flush_res.map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+            let _ = save_journal(target_dir, shared_state.journal);
         }
 
         let part_meta = fs::metadata(&part_path)
@@ -1791,6 +1962,7 @@ where
     }
 
     let total_files = selected_files.len();
+    let mut speed_estimator = SpeedEstimator::new();
     for (idx, mf) in selected_files.iter().enumerate() {
         let res = download_single_file_resumable(
             client,
@@ -1809,6 +1981,7 @@ where
             &mut retry_count,
             &mut last_host_used,
             &mut quarantined_files,
+            &mut speed_estimator,
             &mut on_progress,
         )
         .await;
@@ -2079,6 +2252,7 @@ where
     let all_manifest_paths: BTreeSet<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
     let mut scanned_bytes = 0u64;
     let mut verified_bytes = 0u64;
+    let mut speed_estimator = SpeedEstimator::new();
     for (idx, mf) in manifest.files.iter().enumerate() {
         if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
             cancelled = true;
@@ -2166,6 +2340,7 @@ where
                     &mut retry_count,
                     &mut last_host,
                     &mut quarantined_files,
+                    &mut speed_estimator,
                     &mut on_progress,
                 )
                 .await;
