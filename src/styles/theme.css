@@ -841,6 +841,13 @@ body {
   white-space: nowrap;
 }
 
+.port-card .dl-sub {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.5;
+}
+
 .dl-actions {
   display: flex;
   align-items: center;
