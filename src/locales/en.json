@@ -45,6 +45,7 @@
   "activateBtn": "Activate & Continue →",
   "activatingBtn": "Checking code…",
   "cachedReady": "Saved activation ready ({prefix}).",
+  "legacyReceiptRefresh": "Security update: paste your {prefix} activation code once to refresh your PC license for downloads.",
   "buyCodeCta": "Your PC Is Ready! Buy 1-PC Code (5 JOD) →",
   "codeSupportBtn": "Contact WhatsApp Support ↗",
   "s4Kicker": "STEP 4 OF 5",

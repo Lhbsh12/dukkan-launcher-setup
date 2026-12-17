@@ -2095,3 +2095,116 @@ async fn telemetry_sends_signed_receipt_header_and_repair_enforces_min_client_ve
     assert!(dukkan_setup::installer::port_tag_meets_minimum("v0.2.2-dukkangames.1", "0.2.2").unwrap());
     assert!(!dukkan_setup::installer::port_tag_meets_minimum("v0.2.1-dukkangames.1", "0.2.2").unwrap());
 }
+
+#[tokio::test]
+async fn http_401_aborts_immediately_without_100pct_progress_or_empty_part_spam() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_inner = Arc::clone(&hits);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let h = Arc::clone(&hits_inner);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                h.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"ok":false,"error":"receipt_required","detail":"missing_or_invalid_sig_format"}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let p1 = deterministic_bytes(1, 2048);
+    let p2 = deterministic_bytes(2, 2048);
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.14".to_owned(),
+        total_bytes: (p1.len() + p2.len()) as u64,
+        min_client_version: "2.3.0".to_owned(),
+        files: vec![
+            ManifestFile {
+                path: "a.bin".to_owned(),
+                size: p1.len() as u64,
+                sha256: sha256_hex(&p1),
+                critical: true,
+                mirrors: vec![ManifestMirror {
+                    url: format!("http://127.0.0.1:{port}/data/a.bin"),
+                    priority: 1,
+                }],
+            },
+            ManifestFile {
+                path: "b.bin".to_owned(),
+                size: p2.len() as u64,
+                sha256: sha256_hex(&p2),
+                critical: true,
+                mirrors: vec![ManifestMirror {
+                    url: format!("http://127.0.0.1:{port}/data/b.bin"),
+                    priority: 1,
+                }],
+            },
+        ],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = DownloaderConfig {
+        current_client_version: "2.4.1".to_owned(),
+        api_base: None,
+        backoff_base: Duration::from_millis(5),
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    let out = download_game_data(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        DownloadMode::Full,
+        &cfg,
+        None,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.status, "unauthorized");
+    assert_eq!(out.verify_result, "unauthorized");
+    assert!(out.message_en.contains("401"));
+    assert!(!dest.path().join("a.bin.part").exists(), "Must not leave 0-byte .part spam on 401");
+    assert!(!dest.path().join("b.bin.part").exists(), "Must abort before reaching file b");
+
+    let mut progress_events = Vec::new();
+    let rep = verify_and_repair(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        &cfg,
+        true,
+        None,
+        |evt| progress_events.push(evt),
+    )
+    .await
+    .unwrap();
+    srv.abort();
+    assert!(!rep.ok);
+    assert!(rep.auth_failed);
+    assert_eq!(rep.missing_unrepaired, 1, "Repair must stop on first 401 rather than looping all files");
+    assert!(rep.message_en.contains("401"));
+    assert!(!dest.path().join("a.bin.part").exists());
+    assert!(!dest.path().join("b.bin.part").exists());
+    let last_evt = progress_events.last().expect("final progress event required");
+    assert_eq!(last_evt.stage, "error");
+    assert_eq!(last_evt.bytes_done, 0, "Failed repair must report 0 verified bytes, never 100%");
+}

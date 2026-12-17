@@ -18,7 +18,10 @@ use reqwest::Client;
 use serde::Serialize;
 
 use crate::{
-    activation::{DEFAULT_API_BASE, default_activation_cache_path, load_cached_activation},
+    activation::{
+        DEFAULT_API_BASE, default_activation_cache_path, default_port_receipt_path,
+        resolve_verified_activation,
+    },
     fingerprint::collect_fingerprint,
     gamedownloader::{
         DownloadProgressEvent, DownloaderConfig, MANIFEST_PUBLIC_KEY, OfflineBundleInfo,
@@ -512,9 +515,17 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
         default_drive_port
     };
 
-    let cached = collect_fingerprint()
+    let (cached, legacy_prefix) = collect_fingerprint()
         .ok()
-        .and_then(|fp| load_cached_activation(&default_activation_cache_path(), &fp.machine_hash));
+        .map(|fp| {
+            resolve_verified_activation(
+                &default_activation_cache_path(),
+                &default_port_receipt_path(),
+                &fp.machine_hash,
+                DEFAULT_PORT_REPO,
+            )
+        })
+        .unwrap_or((None, None));
 
     let offline_bundle = detect_offline_bundle(&exe_directory(), MANIFEST_PUBLIC_KEY);
     let is_port_installed = detect_installed_port(&port_dir).is_some();
@@ -530,7 +541,10 @@ pub fn build_initial_wizard_state() -> InitialWizardState {
         default_game_data_dir: initial_game_data_dir.to_string_lossy().into_owned(),
         default_manifest_url: "https://cdn.dukkangames.com/data/data-manifest.json".to_owned(),
         has_cached_activation: cached.is_some(),
-        cached_code_prefix: cached.as_ref().map(|c| c.code_prefix.clone()),
+        cached_code_prefix: cached
+            .as_ref()
+            .map(|c| c.code_prefix.clone())
+            .or(legacy_prefix),
         cached_activated_at: cached.as_ref().map(|c| c.activated_at.clone()),
         cached_release_repo: cached.as_ref().map(|c| {
             if c.release.repo.eq_ignore_ascii_case("Lhbsh12/dukkan-port") {

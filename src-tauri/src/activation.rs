@@ -233,6 +233,93 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
+pub fn has_ed25519_signature(receipt: &ActivationReceipt) -> bool {
+    receipt.ed25519_sig.as_deref().is_some_and(|sig| {
+        let trimmed = sig.trim();
+        trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+pub fn load_port_receipt_for_machine(
+    port_receipt_path: &Path,
+    current_machine_hash: &str,
+) -> Option<ActivationReceipt> {
+    let bytes = fs::read(port_receipt_path).ok()?;
+    let receipt: ActivationReceipt = serde_json::from_slice(&bytes).ok()?;
+    if receipt.machine_hash.eq_ignore_ascii_case(current_machine_hash)
+        && !receipt.signature.is_empty()
+        && has_ed25519_signature(&receipt)
+    {
+        Some(receipt)
+    } else {
+        None
+    }
+}
+
+/// Resolves an Ed25519-signed cached activation for CDN downloads, automatically healing legacy
+/// Setup caches from Port's Ed25519 receipt when present. Returns `(None, Some(prefix))` if only
+/// an older pre-Ed25519 cache exists so Step 3 prompts for a 1-second same-PC refresh.
+pub fn resolve_verified_activation(
+    setup_cache_path: &Path,
+    port_receipt_path: &Path,
+    current_machine_hash: &str,
+    default_port_repo: &str,
+) -> (Option<CachedActivation>, Option<String>) {
+    let legacy_setup = load_cached_activation(setup_cache_path, current_machine_hash);
+    if let Some(ref cached) = legacy_setup
+        && has_ed25519_signature(&cached.receipt)
+    {
+        if port_receipt_path.parent().is_some()
+            && load_port_receipt_for_machine(port_receipt_path, current_machine_hash).is_none()
+            && let Ok(mut encoded) = serde_json::to_vec_pretty(&cached.receipt)
+        {
+            encoded.push(b'\n');
+            let _ = atomic_write_bytes(port_receipt_path, &encoded);
+        }
+        return (Some(cached.clone()), None);
+    }
+
+    if let Some(port_receipt) = load_port_receipt_for_machine(port_receipt_path, current_machine_hash) {
+        let mut upgraded = legacy_setup.unwrap_or_else(|| CachedActivation {
+            code_prefix: port_receipt.code_prefix.clone(),
+            machine_hash: port_receipt.machine_hash.clone(),
+            activated_at: port_receipt.activated_at.clone(),
+            receipt: port_receipt.clone(),
+            release: ReleasePointer {
+                repo: default_port_repo.to_owned(),
+                min_version: "0.8.0".to_owned(),
+            },
+        });
+        upgraded.code_prefix = port_receipt.code_prefix.clone();
+        upgraded.machine_hash = port_receipt.machine_hash.clone();
+        upgraded.activated_at = port_receipt.activated_at.clone();
+        upgraded.receipt = port_receipt;
+        if let Ok(mut encoded) = serde_json::to_vec_pretty(&upgraded) {
+            encoded.push(b'\n');
+            let _ = atomic_write_bytes(setup_cache_path, &encoded);
+        }
+        return (Some(upgraded), None);
+    }
+
+    (None, legacy_setup.map(|c| c.code_prefix))
+}
+
+pub fn load_verified_cdn_receipt(
+    setup_cache_path: &Path,
+    port_receipt_path: &Path,
+    current_machine_hash: &str,
+    default_port_repo: &str,
+) -> Option<ActivationReceipt> {
+    resolve_verified_activation(
+        setup_cache_path,
+        port_receipt_path,
+        current_machine_hash,
+        default_port_repo,
+    )
+    .0
+    .map(|cached| cached.receipt)
+}
+
 pub fn load_cached_activation(cache_path: &Path, current_machine_hash: &str) -> Option<CachedActivation> {
     let bytes = fs::read(cache_path).ok()?;
     let cached: CachedActivation = serde_json::from_slice(&bytes).ok()?;
@@ -525,5 +612,78 @@ mod tests {
         assert_eq!(encode_base64(b"hi"), "aGk=");
         assert_eq!(encode_base64(b"hey"), "aGV5");
         assert_eq!(encode_base64(b"h"), "aA==");
+    }
+
+    #[test]
+    fn heals_legacy_setup_cache_from_ed25519_port_receipt_or_requires_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup_cache = tmp.path().join("Setup").join("activation.json");
+        let port_receipt = tmp.path().join("Port").join("activation-receipt.json");
+        let machine = "a".repeat(64);
+        let valid_ed_sig = "b".repeat(128);
+
+        let legacy = CachedActivation {
+            code_prefix: "DKN-OLD1".to_owned(),
+            machine_hash: machine.clone(),
+            activated_at: "2026-12-14T10:00:00Z".to_owned(),
+            receipt: ActivationReceipt {
+                version: Some(1),
+                code_prefix: "DKN-OLD1".to_owned(),
+                machine_hash: machine.clone(),
+                activated_at: "2026-12-14T10:00:00Z".to_owned(),
+                issued_at: Some("2026-12-14T10:00:00Z".to_owned()),
+                signature: "legacy-hmac".to_owned(),
+                ed25519_sig: None,
+            },
+            release: ReleasePointer {
+                repo: "Lhbsh12/dukkangames-port".to_owned(),
+                min_version: "0.7.5".to_owned(),
+            },
+        };
+        atomic_write_bytes(&setup_cache, &serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        // Without Port Ed25519 receipt, legacy cache must NOT authorize CDN download and exposes prefix for prompt.
+        let (resolved_none, legacy_prefix) = resolve_verified_activation(
+            &setup_cache,
+            &port_receipt,
+            &machine,
+            "Lhbsh12/dukkangames-port",
+        );
+        assert!(resolved_none.is_none());
+        assert_eq!(legacy_prefix.as_deref(), Some("DKN-OLD1"));
+        assert!(load_verified_cdn_receipt(&setup_cache, &port_receipt, &machine, "Lhbsh12/dukkangames-port").is_none());
+
+        // Different machine Port receipt must be ignored cleanly.
+        let other_port = ActivationReceipt {
+            version: Some(1),
+            code_prefix: "DKN-OTHR".to_owned(),
+            machine_hash: "c".repeat(64),
+            activated_at: "2026-12-15T20:00:00Z".to_owned(),
+            issued_at: Some("2026-12-15T20:00:00Z".to_owned()),
+            signature: "hmac".to_owned(),
+            ed25519_sig: Some(valid_ed_sig.clone()),
+        };
+        atomic_write_bytes(&port_receipt, &serde_json::to_vec_pretty(&other_port).unwrap()).unwrap();
+        assert!(load_verified_cdn_receipt(&setup_cache, &port_receipt, &machine, "Lhbsh12/dukkangames-port").is_none());
+
+        // Valid Ed25519 Port receipt for THIS machine heals Setup/activation.json automatically.
+        let fresh_port = ActivationReceipt {
+            machine_hash: machine.clone(),
+            code_prefix: "DKN-NEW2".to_owned(),
+            ed25519_sig: Some(valid_ed_sig.clone()),
+            ..other_port
+        };
+        atomic_write_bytes(&port_receipt, &serde_json::to_vec_pretty(&fresh_port).unwrap()).unwrap();
+        let (healed, prefix_after) = resolve_verified_activation(
+            &setup_cache,
+            &port_receipt,
+            &machine,
+            "Lhbsh12/dukkangames-port",
+        );
+        assert!(prefix_after.is_none());
+        let healed = healed.expect("Ed25519 Port receipt must heal Setup cache");
+        assert_eq!(healed.receipt.ed25519_sig.as_deref(), Some(valid_ed_sig.as_str()));
+        let persisted = load_cached_activation(&setup_cache, &machine).unwrap();
+        assert_eq!(persisted.receipt.ed25519_sig.as_deref(), Some(valid_ed_sig.as_str()));
     }
 }

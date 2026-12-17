@@ -1,6 +1,6 @@
 [package]
 name = "dukkan-setup"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2024"
 description = "DukkanGames Launcher bilingual Windows wizard and hardened game-data downloader"
 license = "MIT"

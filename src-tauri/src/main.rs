@@ -6,7 +6,8 @@ use dukkan_setup::{
     DownloaderRuntimeState, ExistingFolderResult, InitialWizardState, ManifestPreview,
     activation::{
         ActivationReceipt, ActivationResult, DEFAULT_API_BASE, activate_code_with_api,
-        default_activation_cache_path, load_cached_activation, sync_receipt_to_port_cache,
+        default_activation_cache_path, default_port_receipt_path, load_verified_cdn_receipt,
+        sync_receipt_to_port_cache,
     },
     build_initial_wizard_state, evaluate_existing_folder,
     fingerprint::collect_fingerprint,
@@ -43,10 +44,14 @@ fn require_non_empty_trimmed(raw: &str, label: &str) -> Result<String, String> {
 }
 
 fn load_current_machine_receipt() -> Option<ActivationReceipt> {
-    collect_fingerprint()
-        .ok()
-        .and_then(|fp| load_cached_activation(&default_activation_cache_path(), &fp.machine_hash))
-        .map(|cached| cached.receipt)
+    collect_fingerprint().ok().and_then(|fp| {
+        load_verified_cdn_receipt(
+            &default_activation_cache_path(),
+            &default_port_receipt_path(),
+            &fp.machine_hash,
+            DEFAULT_PORT_REPO,
+        )
+    })
 }
 
 #[tauri::command]
@@ -406,6 +411,7 @@ async fn verify_or_repair_data(
                 ok: false,
                 cancelled: true,
                 update_required: false,
+                auth_failed: false,
                 verified_ok: 0,
                 repaired: 0,
                 fetched_deferred: 0,

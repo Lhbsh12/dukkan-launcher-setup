@@ -250,6 +250,8 @@ pub struct VerifyRepairReport {
     pub ok: bool,
     pub cancelled: bool,
     pub update_required: bool,
+    #[serde(default)]
+    pub auth_failed: bool,
     pub verified_ok: usize,
     pub repaired: usize,
     pub fetched_deferred: usize,
@@ -869,6 +871,7 @@ fn is_storage_full_error(err: &anyhow::Error) -> bool {
 enum ChunkTransferError {
     Aborted,
     DiskFull { deficit_bytes: u64 },
+    Unauthorized(#[allow(dead_code)] String),
     NetworkOrServer(#[allow(dead_code)] String),
 }
 
@@ -981,6 +984,7 @@ where
 
     let mut chunk_done = chunk_offset == chunk_total_len;
     let mut mirror_attempts = 0usize;
+    let mut unauthorized_err: Option<String> = None;
 
     while !chunk_done && mirror_attempts < mirrors.len() {
         let m_idx = (mirror_offset + mirror_attempts) % mirrors.len();
@@ -1059,6 +1063,10 @@ where
                 Ok(Ok(r)) if r.status().as_u16() == 206 || r.status().is_success() => r,
                 Ok(Ok(r)) => {
                     let status_u16 = r.status().as_u16();
+                    if status_u16 == 401 {
+                        unauthorized_err = Some(format!("HTTP 401 Unauthorized from {host_key}"));
+                        break;
+                    }
                     let mut guard = shared.lock().await;
                     let tripped = guard.pool.record_failure(&host_key);
                     if tripped || status_u16 == 404 || status_u16 == 403 {
@@ -1290,6 +1298,9 @@ where
     }
 
     if !chunk_done {
+        if let Some(auth_msg) = unauthorized_err {
+            return Err(ChunkTransferError::Unauthorized(auth_msg));
+        }
         return Err(ChunkTransferError::NetworkOrServer(format!(
             "All mirrors exhausted while downloading {} chunk {}",
             mf.path, chunk_idx
@@ -1479,6 +1490,7 @@ where
                 on_progress,
             });
 
+            let mut first_err: Option<ChunkTransferError> = None;
             {
                 let mut futs = futures_util::stream::iter(pending_chunks.into_iter().map(|chunk_idx| {
                     transfer_single_chunk(
@@ -1500,16 +1512,23 @@ where
                 .buffer_unordered(concurrency);
 
                 while let Some(chunk_res) = futs.next().await {
-                    chunk_res?;
+                    if let Err(err) = chunk_res {
+                        first_err = Some(err);
+                        break;
+                    }
                 }
             }
 
             let mut shared_state = shared.into_inner();
-            shared_state
-                .pfile
-                .flush()
-                .map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
+            let flush_res = shared_state.pfile.flush();
             drop(shared_state.pfile);
+            if let Some(err) = first_err {
+                if fs::metadata(&part_path).is_ok_and(|m| m.len() == 0) {
+                    let _ = fs::remove_file(&part_path);
+                }
+                return Err(err);
+            }
+            flush_res.map_err(|e| ChunkTransferError::NetworkOrServer(e.to_string()))?;
         }
 
         let part_meta = fs::metadata(&part_path)
@@ -1838,6 +1857,23 @@ where
                     message_en: "Download paused cleanly; resume anytime from saved progress.".to_owned(),
                     message_ar: "تم إيقاف التحميل مؤقتاً مع حفظ التقدم للاستئناف لاحقاً.".to_owned(),
                 }),
+                ChunkTransferError::Unauthorized(_) => Ok(DownloadOutcome {
+                    status: "unauthorized".to_owned(),
+                    degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else { 1 },
+                    verify_result: "unauthorized".to_owned(),
+                    files_verified: journal.files.values().filter(|e| e.status == FileJournalStatus::Verified).count(),
+                    files_deferred: journal.files.values().filter(|e| e.status == FileJournalStatus::Deferred).count(),
+                    files_repaired: 0,
+                    bytes_transferred,
+                    total_bytes: selected_total_bytes,
+                    mirror_switches,
+                    retry_count,
+                    host_used: sanitize_host_label(&last_host_used),
+                    quarantined_files,
+                    deficit_bytes: None,
+                    message_en: "Download authorization was rejected (HTTP 401). Click Back, paste your DKN code on Step 3, and click Activate to refresh your PC license.".to_owned(),
+                    message_ar: "تم رفض تصريح التحميل من الخادم (401). اضغط «رجوع» وأعد لصق كود التفعيل DKN في الخطوة 3 لتحديث ترخيص جهازك ثم أعد المحاولة.".to_owned(),
+                }),
                 ChunkTransferError::NetworkOrServer(_) => Ok(DownloadOutcome {
                     status: "failed".to_owned(),
                     degradation_step: if mode == DownloadMode::CriticalOnly { 3 } else if mirror_switches > 0 { 2 } else { 1 },
@@ -1969,6 +2005,7 @@ where
             ok: false,
             cancelled: false,
             update_required: true,
+            auth_failed: false,
             verified_ok: 0,
             repaired: 0,
             fetched_deferred: 0,
@@ -1999,6 +2036,7 @@ where
                 ok: false,
                 cancelled: false,
                 update_required: false,
+                auth_failed: false,
                 verified_ok: 0,
                 repaired: 0,
                 fetched_deferred: 0,
@@ -2028,6 +2066,7 @@ where
     let mut fetched_deferred = 0usize;
     let mut missing_unrepaired = 0usize;
     let mut cancelled = false;
+    let mut auth_failed = false;
     let mut disk_full_deficit: Option<u64> = None;
     let mut files_checked = 0usize;
     let mut quarantined_files = Vec::new();
@@ -2039,6 +2078,7 @@ where
     let total_files = manifest.files.len();
     let all_manifest_paths: BTreeSet<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
     let mut scanned_bytes = 0u64;
+    let mut verified_bytes = 0u64;
     for (idx, mf) in manifest.files.iter().enumerate() {
         if cancel_flag.is_some_and(|c| c.load(Ordering::SeqCst)) {
             cancelled = true;
@@ -2048,7 +2088,7 @@ where
             current_file: mf.path.clone(),
             files_done: idx,
             files_total: total_files,
-            bytes_done: scanned_bytes,
+            bytes_done: if refetch_missing { verified_bytes } else { scanned_bytes },
             total_bytes: manifest.total_bytes,
             active_host: sanitize_host_label(&last_host),
             stage: "verifying".to_owned(),
@@ -2082,6 +2122,7 @@ where
             };
             if matched {
                 verified_ok += 1;
+                verified_bytes = verified_bytes.saturating_add(mf.size);
                 if let Some(entry) = journal.as_mut().and_then(|j| j.files.get_mut(&mf.path)) {
                     entry.status = FileJournalStatus::Verified;
                     entry.bytes_committed = mf.size;
@@ -2130,6 +2171,7 @@ where
                 .await;
                 match res {
                     Ok(()) => {
+                        verified_bytes = verified_bytes.saturating_add(mf.size);
                         if was_corrupt {
                             repaired += 1;
                         } else if was_deferred {
@@ -2147,6 +2189,11 @@ where
                         disk_full_deficit = Some(deficit_bytes);
                         break;
                     }
+                    Err(ChunkTransferError::Unauthorized(_)) => {
+                        auth_failed = true;
+                        missing_unrepaired += 1;
+                        break;
+                    }
                     Err(_) => {
                         missing_unrepaired += 1;
                     }
@@ -2159,21 +2206,34 @@ where
         scanned_bytes = scanned_bytes.saturating_add(mf.size);
     }
 
+    let ok = !cancelled && !auth_failed && disk_full_deficit.is_none() && missing_unrepaired == 0;
     on_progress(DownloadProgressEvent {
         current_file: String::new(),
-        files_done: if cancelled || disk_full_deficit.is_some() {
+        files_done: if ok {
+            total_files
+        } else if cancelled || disk_full_deficit.is_some() {
             files_checked
         } else {
-            total_files
+            verified_ok
+                .saturating_add(repaired)
+                .saturating_add(fetched_deferred)
         },
         files_total: total_files,
-        bytes_done: scanned_bytes.min(manifest.total_bytes),
+        bytes_done: if ok {
+            manifest.total_bytes
+        } else if !refetch_missing {
+            scanned_bytes.min(manifest.total_bytes)
+        } else {
+            verified_bytes.min(manifest.total_bytes)
+        },
         total_bytes: manifest.total_bytes,
         active_host: sanitize_host_label(&last_host),
         stage: if cancelled || disk_full_deficit.is_some() {
             "paused"
-        } else {
+        } else if ok {
             "done"
+        } else {
+            "error"
         }
         .to_owned(),
         speed_bps: 0,
@@ -2184,12 +2244,13 @@ where
         save_journal(target_dir, j)?;
     }
 
-    let ok = !cancelled && disk_full_deficit.is_none() && missing_unrepaired == 0;
     if ok {
         write_game_meta(target_dir, manifest);
     }
     let verify_result = if cancelled {
         "cancelled".to_owned()
+    } else if auth_failed {
+        "unauthorized".to_owned()
     } else if !ok {
         "failed".to_owned()
     } else if !refetch_missing && bytes_transferred == 0 {
@@ -2235,6 +2296,11 @@ where
                 "تم إيقاف فحص المجلد مؤقتاً. اضغط «اعتماد هذا المجلد» مجدداً عندما تكون جاهزاً.".to_owned(),
             )
         }
+    } else if auth_failed {
+        (
+            "Download authorization was rejected (HTTP 401). Click Back, paste your DKN code on Step 3, and click Activate to refresh your PC license.".to_owned(),
+            "تم رفض تصريح التحميل من الخادم (401). اضغط «رجوع» وأعد لصق كود التفعيل DKN في الخطوة 3 لتحديث ترخيص جهازك ثم أعد المحاولة.".to_owned(),
+        )
     } else if let Some(deficit) = disk_full_deficit {
         let deficit_gb = format_gb(deficit).max(0.01);
         (
@@ -2272,6 +2338,7 @@ where
         ok,
         cancelled,
         update_required: false,
+        auth_failed,
         verified_ok,
         repaired,
         fetched_deferred,
@@ -2370,6 +2437,7 @@ where
             ok: false,
             cancelled: false,
             update_required: true,
+            auth_failed: false,
             verified_ok: 0,
             repaired: 0,
             fetched_deferred: 0,
@@ -2402,6 +2470,7 @@ where
             ok: false,
             cancelled: false,
             update_required: false,
+            auth_failed: false,
             verified_ok: 0,
             repaired: 0,
             fetched_deferred: 0,
@@ -2426,6 +2495,7 @@ where
             ok: false,
             cancelled: false,
             update_required: false,
+            auth_failed: false,
             verified_ok: 0,
             repaired: 0,
             fetched_deferred: 0,
@@ -2448,6 +2518,7 @@ where
             ok: false,
             cancelled: false,
             update_required: false,
+            auth_failed: false,
             verified_ok: 0,
             repaired: 0,
             fetched_deferred: 0,
@@ -2641,6 +2712,7 @@ where
         ok,
         cancelled,
         update_required: false,
+        auth_failed: false,
         verified_ok,
         repaired: 0,
         fetched_deferred: 0,

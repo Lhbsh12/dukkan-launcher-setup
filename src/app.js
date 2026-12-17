@@ -261,6 +261,8 @@ function applyTranslations() {
 
   if (state.wizard?.hasCachedActivation && state.wizard?.cachedCodePrefix && !$('inputCode').value.trim()) {
     setBanner('activationStatus', t('cachedReady', { prefix: `${state.wizard.cachedCodePrefix}-****` }), 'ok');
+  } else if (!state.wizard?.hasCachedActivation && state.wizard?.cachedCodePrefix && !$('inputCode').value.trim()) {
+    setBanner('activationStatus', t('legacyReceiptRefresh', { prefix: `${state.wizard.cachedCodePrefix}-****` }));
   }
   if (state.setupUpdate?.updateAvailable) {
     $('txtSetupUpdate').textContent = t('updateSetup', { ver: state.setupUpdate.latestVersion });
@@ -528,7 +530,8 @@ function updateDownloadButtons() {
 function handleProgressEvent(ev) {
   const total = ev.totalBytes || 0;
   const done = ev.bytesDone || 0;
-  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  const rawPct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const pct = ev.stage === 'error' ? Math.min(99, Math.max(0, Math.floor((done / (total || 1)) * 100))) : Math.min(100, rawPct);
   $('dlPctText').textContent = `${pct}%`;
   $('dlProgressFill').style.width = `${pct}%`;
   if (total > 0) {
@@ -586,6 +589,9 @@ async function runGameDownload() {
       setBanner('downloadStatus', state.lang === 'ar' ? out.messageAr : out.messageEn);
       audioCtrl.pauseDownloadLoop();
     } else {
+      if (out.status === 'unauthorized' || out.verifyResult === 'unauthorized') {
+        state.wizard.hasCachedActivation = false;
+      }
       state.downloadPaused = true;
       $('btnRepairFiles').hidden = false;
       setBanner('downloadStatus', state.lang === 'ar' ? out.messageAr : out.messageEn, 'err');
@@ -621,6 +627,9 @@ async function runRepairFiles() {
       $('dlProgressFill').style.width = '100%';
       setBanner('downloadStatus', state.lang === 'ar' ? rep.messageAr : rep.messageEn, 'ok');
     } else {
+      if (rep.authFailed) {
+        state.wizard.hasCachedActivation = false;
+      }
       $('btnRepairFiles').hidden = false;
       setBanner('downloadStatus', state.lang === 'ar' ? rep.messageAr : rep.messageEn, 'err');
     }
@@ -742,6 +751,8 @@ function wireEvents() {
     try {
       const res = await invoke('activate_code', { code: raw });
       if (res.ok) {
+        state.wizard.hasCachedActivation = true;
+        if (res.codePrefix) state.wizard.cachedCodePrefix = res.codePrefix;
         if (res.release?.repo) state.wizard.cachedReleaseRepo = res.release.repo;
         if (res.release?.minVersion) state.wizard.cachedReleaseMinVersion = res.release.minVersion;
         setBanner('activationStatus', state.lang === 'ar' ? res.messageAr : res.messageEn, 'ok');
