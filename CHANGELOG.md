@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.4.3
+
+- Stabilize R2 edge download throughput and prevent endless slow-chunk reconnect loops: align chunk size to Cloudflare Edge 16 MiB cache blocks (`16 MiB` chunks), tune parallel HTTP/1.1 connections to `8` streams with a `128 KiB/s` slow-chunk floor, and add per-host slow-fallback mode (`180s` cooldown after 2 slow events, `max_slow_swaps = 1`) so genuinely slow or throttled connections finish smoothly without repeatedly aborting active transfers.
+
 ## 2.4.2
 
 - Eliminate Step 4 download speed instability and mutex freezes: decouple disk writes from the shared transfer mutex, remove synchronous `FlushFileBuffers` (`sync_all`) calls from per-chunk checkpoints (async background compact journal flushes), and maintain `O(1)` incremental progress counters across files.

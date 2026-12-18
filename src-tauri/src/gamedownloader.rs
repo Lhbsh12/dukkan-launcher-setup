@@ -96,7 +96,7 @@ impl Drop for SleepLockGuard {
 }
 
 pub const MANIFEST_PUBLIC_KEY: &[u8; 32] = include_bytes!("../keys/manifest-signing.pub");
-pub const DEFAULT_CHUNK_SIZE: u64 = 8 * 1024 * 1024; // 8 MB
+pub const DEFAULT_CHUNK_SIZE: u64 = 16 * 1024 * 1024; // 16 MB (matches dukkan-cdn edge cache max)
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,7 +199,7 @@ impl Default for DownloaderConfig {
     fn default() -> Self {
         Self {
             chunk_size: DEFAULT_CHUNK_SIZE,
-            max_concurrency: 12,
+            max_concurrency: 8,
             breaker_threshold: 3,
             breaker_cooldown: Duration::from_secs(600),
             backoff_base: Duration::from_secs(1),
@@ -207,7 +207,7 @@ impl Default for DownloaderConfig {
             request_timeout: Duration::from_secs(15),
             stall_idle_timeout: Duration::from_secs(8),
             slow_chunk_grace: Duration::from_secs(6),
-            slow_chunk_min_bps: 512 * 1024,
+            slow_chunk_min_bps: 128 * 1024,
             journal_flush_interval: Duration::from_secs(10),
             current_client_version: SETUP_VERSION.to_owned(),
             api_base: Some(crate::activation::DEFAULT_API_BASE.to_owned()),
@@ -285,10 +285,15 @@ pub struct OfflineBundleInfo {
     pub total_bytes: u64,
 }
 
-#[derive(Clone, Debug)]
+const SLOW_FALLBACK_THRESHOLD: u32 = 2;
+const SLOW_FALLBACK_COOLDOWN: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Debug, Default)]
 struct HostState {
     consecutive_errors: u32,
     cooled_until: Option<Instant>,
+    consecutive_slow_aborts: u32,
+    slow_fallback_until: Option<Instant>,
 }
 
 pub struct HostHealthPool {
@@ -332,22 +337,42 @@ impl HostHealthPool {
             .is_some_and(|until| Instant::now() >= until)
     }
 
+    pub fn is_in_slow_fallback(&self, host_key: &str) -> bool {
+        self.states
+            .get(host_key)
+            .and_then(|s| s.slow_fallback_until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     pub fn record_success(&mut self, host_key: &str) {
-        self.states.insert(
-            host_key.to_owned(),
-            HostState {
-                consecutive_errors: 0,
-                cooled_until: None,
-            },
-        );
+        let entry = self.states.entry(host_key.to_owned()).or_default();
+        entry.consecutive_errors = 0;
+        entry.cooled_until = None;
+    }
+
+    /// Tracks consecutive slow-stream events on a host; once threshold is reached, enables
+    /// slow-line fallback so remaining chunks stop mid-stream aborting on steady slow links.
+    pub fn record_slow_event(&mut self, host_key: &str) -> bool {
+        let entry = self.states.entry(host_key.to_owned()).or_default();
+        entry.consecutive_slow_aborts = entry.consecutive_slow_aborts.saturating_add(1);
+        if entry.consecutive_slow_aborts >= SLOW_FALLBACK_THRESHOLD {
+            entry.slow_fallback_until = Some(Instant::now() + SLOW_FALLBACK_COOLDOWN);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_slow_fallback(&mut self, host_key: &str) {
+        if let Some(entry) = self.states.get_mut(host_key) {
+            entry.consecutive_slow_aborts = 0;
+            entry.slow_fallback_until = None;
+        }
     }
 
     /// Returns true if this error just tripped the circuit breaker.
     pub fn record_failure(&mut self, host_key: &str) -> bool {
-        let entry = self.states.entry(host_key.to_owned()).or_insert(HostState {
-            consecutive_errors: 0,
-            cooled_until: None,
-        });
+        let entry = self.states.entry(host_key.to_owned()).or_default();
         entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
         if entry.consecutive_errors >= self.threshold {
             entry.cooled_until = Some(Instant::now() + self.cooldown);
@@ -1113,7 +1138,7 @@ where
         }
 
         let mut host_succeeded = false;
-        let max_slow_swaps: u32 = if mirrors.len() > 1 { 1 } else { 2 };
+        let max_slow_swaps: u32 = 1;
         let mut hard_errors: u32 = 0;
         let mut slow_swaps: u32 = 0;
         let mut pending_sleep: Option<Duration> = None;
@@ -1201,7 +1226,13 @@ where
             let attempt_started = Instant::now();
             let mut attempt_bytes = 0u64;
             let read_idle_timeout = cfg.request_timeout.min(cfg.stall_idle_timeout).max(Duration::from_millis(50));
-            let disable_slow_abort = slow_swaps >= max_slow_swaps;
+            let host_in_slow_fallback = if mirrors.len() == 1 {
+                let guard = shared.lock().await;
+                guard.pool.is_in_slow_fallback(&host_key)
+            } else {
+                false
+            };
+            let mut disable_slow_abort = slow_swaps >= max_slow_swaps || host_in_slow_fallback;
 
             loop {
                 let next_res = tokio::select! {
@@ -1357,9 +1388,23 @@ where
                             let elapsed_s = attempt_started.elapsed().as_secs_f64().max(0.001);
                             let avg_bps = (attempt_bytes as f64) / elapsed_s;
                             if avg_bps < cfg.slow_chunk_min_bps as f64 {
-                                slow_stream_abort = true;
-                                stream_err = true;
-                                break;
+                                let should_abort = if mirrors.len() == 1 {
+                                    let mut guard = shared.lock().await;
+                                    if guard.pool.is_in_slow_fallback(&host_key) {
+                                        disable_slow_abort = true;
+                                        false
+                                    } else {
+                                        let _ = guard.pool.record_slow_event(&host_key);
+                                        true
+                                    }
+                                } else {
+                                    true
+                                };
+                                if should_abort {
+                                    slow_stream_abort = true;
+                                    stream_err = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1372,9 +1417,21 @@ where
 
             if !stream_err && chunk_offset >= chunk_total_len {
                 host_succeeded = true;
+                let attempt_elapsed = attempt_started.elapsed();
                 let mut guard = shared.lock().await;
                 let state = &mut *guard;
                 state.pool.record_success(&host_key);
+                if mirrors.len() == 1 && cfg.slow_chunk_min_bps > 0 && attempt_bytes > 0 {
+                    let elapsed_s = attempt_elapsed.as_secs_f64().max(0.001);
+                    let avg_bps = (attempt_bytes as f64) / elapsed_s;
+                    if attempt_elapsed >= cfg.slow_chunk_grace && avg_bps < cfg.slow_chunk_min_bps as f64 {
+                        let _ = state.pool.record_slow_event(&host_key);
+                    } else if avg_bps >= cfg.slow_chunk_min_bps as f64
+                        && attempt_bytes >= (chunk_total_len / 2).max(1)
+                    {
+                        state.pool.clear_slow_fallback(&host_key);
+                    }
+                }
                 if !state.last_host_used.is_empty()
                     && *state.last_host_used != mirror.url
                     && !HostHealthPool::host_key(state.last_host_used).eq_ignore_ascii_case(&host_key)

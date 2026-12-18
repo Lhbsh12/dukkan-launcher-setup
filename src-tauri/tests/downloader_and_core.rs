@@ -2443,3 +2443,134 @@ async fn slow_connection_fallback_completes_when_all_attempts_are_genuinely_slow
     assert_eq!(out.status, "completed");
     assert_eq!(fs::read(dest.path().join("bin/rural.bin")).unwrap(), payload);
 }
+
+#[tokio::test]
+async fn slow_multi_chunk_enters_host_fallback_without_repeating_aborts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let chunk_size = 512 * 1024u64;
+    let payload = deterministic_bytes(91, (4 * chunk_size) as usize);
+    let srv_payload = payload.clone();
+    let get_requests = Arc::new(AtomicUsize::new(0));
+    let get_requests_srv = Arc::clone(&get_requests);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else { break };
+            let p = srv_payload.clone();
+            let req_counter = Arc::clone(&get_requests_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let read_n = s.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..read_n]);
+                if req_str.starts_with("HEAD ") {
+                    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", p.len());
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                req_counter.fetch_add(1, Ordering::SeqCst);
+                let mut start = 0usize;
+                let mut end = p.len() - 1;
+                for line in req_str.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("range")
+                    {
+                        if let Some(rest) = v.trim().strip_prefix("bytes=")
+                            && let Some((a, b)) = rest.split_once('-')
+                        {
+                            start = a.parse().unwrap_or(0);
+                            end = b.parse().unwrap_or(p.len() - 1).min(p.len() - 1);
+                        }
+                    }
+                }
+                let slice = &p[start..=end];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
+                    p.len(),
+                    slice.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let mut pos = 0usize;
+                while pos < slice.len() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let step = (16 * 1024).min(slice.len() - pos);
+                    if s.write_all(&slice[pos..pos + step]).await.is_err() {
+                        break;
+                    }
+                    pos += step;
+                }
+            });
+        }
+    });
+
+    let kp = TestKeypair::generate();
+    let mut manifest = GameManifestV2 {
+        schema_version: 2,
+        game_id: "dukkan-game-data".to_owned(),
+        data_version: "2026.12.14".to_owned(),
+        total_bytes: payload.len() as u64,
+        min_client_version: "1.0.0".to_owned(),
+        files: vec![ManifestFile {
+            path: "bin/multi-slow.bin".to_owned(),
+            size: payload.len() as u64,
+            sha256: sha256_hex(&payload),
+            critical: true,
+            mirrors: vec![ManifestMirror {
+                url: format!("http://127.0.0.1:{port}/data/multi-slow.bin"),
+                priority: 1,
+            }],
+        }],
+        roots_hash: String::new(),
+        signature: String::new(),
+    };
+    kp.sign_manifest(&mut manifest);
+
+    let dest = tempfile::tempdir().unwrap();
+    let cfg = DownloaderConfig {
+        chunk_size,
+        max_concurrency: 2,
+        slow_chunk_grace: Duration::from_millis(80),
+        slow_chunk_min_bps: 20_000_000,
+        backoff_base: Duration::from_millis(5),
+        api_base: None,
+        fs_checker: Arc::new(MockFs("NTFS")),
+        space_provider: Arc::new(MockSpace(Arc::new(AtomicU64::new(50_000_000)))),
+        ..DownloaderConfig::default()
+    };
+
+    let out = download_game_data(
+        &Client::new(),
+        &manifest,
+        &kp.pub_raw,
+        dest.path(),
+        DownloadMode::Full,
+        &cfg,
+        None,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    srv.abort();
+
+    assert_eq!(out.status, "completed");
+    assert!(
+        (1..=2).contains(&out.retry_count),
+        "Host slow fallback must stop per-chunk disconnect storms across 4 chunks; got retries={}",
+        out.retry_count
+    );
+    assert!(
+        get_requests.load(Ordering::SeqCst) <= 6,
+        "Expected at most 6 GET requests (4 chunks + <=2 slow probes), got {}",
+        get_requests.load(Ordering::SeqCst)
+    );
+    assert_eq!(fs::read(dest.path().join("bin/multi-slow.bin")).unwrap(), payload);
+
+    let defaults = DownloaderConfig::default();
+    assert_eq!(defaults.chunk_size, 16 * 1024 * 1024);
+    assert_eq!(defaults.max_concurrency, 8);
+    assert_eq!(defaults.slow_chunk_min_bps, 128 * 1024);
+}
