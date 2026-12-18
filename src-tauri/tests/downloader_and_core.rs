@@ -2258,7 +2258,7 @@ async fn aborts_slow_stalled_chunk_and_retries_fast_stream() {
                 let _ = s.write_all(hdr.as_bytes()).await;
                 if n == 1 {
                     // First GET (after HEAD probe n == 0): dribble slowly under slow_chunk_min_bps
-                    let head_len = 8 * 1024.min(slice.len());
+                    let head_len = (8 * 1024).min(slice.len());
                     let _ = s.write_all(&slice[..head_len]).await;
                     let mut pos = head_len;
                     while pos < slice.len() {
@@ -2381,7 +2381,7 @@ async fn slow_connection_fallback_completes_when_all_attempts_are_genuinely_slow
                 let mut pos = 0usize;
                 while pos < slice.len() {
                     tokio::time::sleep(Duration::from_millis(8)).await;
-                    let step = 32 * 1024.min(slice.len() - pos);
+                    let step = (32 * 1024).min(slice.len() - pos);
                     if s.write_all(&slice[pos..pos + step]).await.is_err() {
                         break;
                     }
